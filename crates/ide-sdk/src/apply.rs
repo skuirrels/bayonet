@@ -1402,7 +1402,15 @@ pub fn apply_to_run_configs(configs: &mut [RunConfig], root: &Path, s: &Settings
             "python" | "pytest" | "django-test" => {
                 if let Some(py) = &explicit_python {
                     let runner = PY_RUNNERS.contains(&c.command.as_str());
-                    if (c.kind == "python" || c.kind == "django-test") && (runner || is_python_command(&c.command)) {
+                    // Options for the runner itself (`uv run --with rich …`, `--no-sync`,
+                    // `--project member`) only mean something to it: keep that command (#5874).
+                    let runner_options = runner
+                        && c.args.first().map(String::as_str) == Some("run")
+                        && c.args.get(1).is_some_and(|a| a.starts_with('-'));
+                    if (c.kind == "python" || c.kind == "django-test")
+                        && !runner_options
+                        && (runner || is_python_command(&c.command))
+                    {
                         if runner && c.args.first().map(String::as_str) == Some("run") {
                             // `uv run python …` → `<interpreter> …`
                             let skip = if c.args.get(1).is_some_and(|a| is_python_command(a)) { 2 } else { 1 };
