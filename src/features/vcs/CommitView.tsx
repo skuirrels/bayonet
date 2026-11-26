@@ -658,6 +658,7 @@ export function ChangesTree({ mode }: { mode: "commit" | "local" | "dialog" }) {
       >
         <Tree<ChangeNode>
           handleRef={treeRef}
+          horizontalScroll
           roots={roots}
           getKey={(n) => n.key}
           getLabel={nodeText}
