@@ -159,7 +159,11 @@ describe("remote attach requests", () => {
       port: 9229,
       localRoot: "/p",
       remoteRoot: "/usr/src/app",
+      autoAttachChildProcesses: false,
     });
+    // Without a remote root the program may be local, and its child processes are followed.
+    const local = JSON.parse(remoteAttachConfig(configOf(nodeRemoteType), "/p")!.extraJson!);
+    expect(local).not.toHaveProperty("autoAttachChildProcesses");
   });
 
   it("PHP Remote Debug defaults to port 9003 and shows the xdebug command line", () => {
