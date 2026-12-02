@@ -8,6 +8,14 @@ import { invoke as __TAURI_INVOKE, Channel } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	appInfo: () => __TAURI_INVOKE<AppInfo>("app_info"),
+	/**
+	 *  File › Open…: a folder or a file from one native panel (macOS). Elsewhere `Unavailable`:
+	 *  the caller asks which kind to pick instead. None when cancelled.
+	 */
+	dialogPickOpenTarget: (title: string, directory: string | null) => typedError<{
+	path: IpcPath,
+	directory: boolean,
+} | null, IdeError>(__TAURI_INVOKE("dialog_pick_open_target", { title, directory })),
 	/**  Devices `adb` knows about, online ones first. */
 	androidDevices: () => typedError<AndroidDevice[], IdeError>(__TAURI_INVOKE("android_devices")),
 	/**
@@ -990,6 +998,13 @@ export const commands = {
 	debugAttachableProcesses: () => typedError<AttachableProcess[], IdeError>(__TAURI_INVOKE("debug_attachable_processes")),
 	/**  Copies a Linux netcoredbg into a container; the `pipeTransport` JSON that attaches through it. */
 	debugPrepareContainer: (container: string) => typedError<string, IdeError>(__TAURI_INVOKE("debug_prepare_container", { container })),
+	/**  Attach to Process on an SSH host: the .NET processes on the host of an SSH configuration (its id). */
+	debugSshProcesses: (configuration: string) => typedError<AttachableProcess[], IdeError>(__TAURI_INVOKE("debug_ssh_processes", { configuration })),
+	/**
+	 *  Installs a Linux netcoredbg on an SSH configuration's host when it has none; the
+	 *  `pipeTransport` JSON that attaches through it.
+	 */
+	debugPrepareSsh: (configuration: string) => typedError<string, IdeError>(__TAURI_INVOKE("debug_prepare_ssh", { configuration })),
 	/**
 	 *  Remote JVM Debug in listen mode: waits (cancellable through `request`) for the remote
 	 *  JVM to connect to `host:port`; returns the loopback port java-debug attaches to.
@@ -1011,6 +1026,10 @@ export const commands = {
 	coverageImport: (path: IpcPath) => typedError<CoverageSuite, IdeError>(__TAURI_INVOKE("coverage_import", { path })),
 	/**  Solution files at the project root: the one opened last first, then `.slnx` before `.sln` before `.slnf`. */
 	dotnetSolutions: () => typedError<IpcPath[], IdeError>(__TAURI_INVOKE("dotnet_solutions")),
+	/**  The solutions Choose Solution… offers: the project root's, then those in its subfolders. */
+	dotnetSolutionChoices: () => typedError<SolutionChoices, IdeError>(__TAURI_INVOKE("dotnet_solution_choices")),
+	/**  Makes `path`, in the project root or a folder below it, the project's solution. */
+	dotnetUseSolution: (path: IpcPath) => typedError<null, IdeError>(__TAURI_INVOKE("dotnet_use_solution", { path })),
 	/**
 	 *  The folder that opens as the project for the solution file `path` (File › Open Solution…,
 	 *  a drop on the Welcome screen); None when `path` is not one (a folder named `App.sln`).
@@ -1023,12 +1042,22 @@ export const commands = {
 	dotnetChooseSolution: (path: string) => typedError<null, IdeError>(__TAURI_INVOKE("dotnet_choose_solution", { path })),
 	/**  The solution at `path`: its folders, projects and solution items. */
 	dotnetSolution: (path: IpcPath) => typedError<Solution, IdeError>(__TAURI_INVOKE("dotnet_solution", { path })),
-	/**  Searches the package sources of the project's `nuget.config`. */
-	nugetSearch: (query: string, prerelease: boolean, skip: number, take: number) => typedError<PackageSearch, IdeError>(__TAURI_INVOKE("nuget_search", { query, prerelease, skip, take })),
+	/**  Searches the package sources of the project's `nuget.config` (`sources`: only those; none: all enabled). */
+	nugetSearch: (query: string, prerelease: boolean, skip: number, take: number, sources: string[]) => typedError<PackageSearch, IdeError>(__TAURI_INVOKE("nuget_search", { query, prerelease, skip, take, sources })),
 	/**  Every version of package `id`, newest first. */
-	nugetVersions: (id: string, prerelease: boolean) => typedError<string[], IdeError>(__TAURI_INVOKE("nuget_versions", { id, prerelease })),
+	nugetVersions: (id: string, prerelease: boolean, sources: string[]) => typedError<string[], IdeError>(__TAURI_INVOKE("nuget_versions", { id, prerelease, sources })),
 	/**  The packages of every project of the solution; `outdated` adds the latest versions. */
-	nugetInstalled: (outdated: boolean, prerelease: boolean) => typedError<InstalledPackages, IdeError>(__TAURI_INVOKE("nuget_installed", { outdated, prerelease })),
+	nugetInstalled: (outdated: boolean, prerelease: boolean, sources: string[]) => typedError<InstalledPackages, IdeError>(__TAURI_INVOKE("nuget_installed", { outdated, prerelease, sources })),
+	/**  The package sources in effect at the project root. */
+	nugetSources: () => typedError<PackageSource[], IdeError>(__TAURI_INVOKE("nuget_sources")),
+	/**  Adds a package source to the user-wide or the solution's `nuget.config`. */
+	nugetAddSource: (name: string, url: string, scope: SourceScope) => typedError<null, IdeError>(__TAURI_INVOKE("nuget_add_source", { name, url, scope })),
+	/**  Points package source `name` at `url`. */
+	nugetUpdateSource: (name: string, url: string) => typedError<null, IdeError>(__TAURI_INVOKE("nuget_update_source", { name, url })),
+	/**  Removes package source `name`. */
+	nugetRemoveSource: (name: string) => typedError<null, IdeError>(__TAURI_INVOKE("nuget_remove_source", { name })),
+	/**  Enables or disables package source `name`. */
+	nugetEnableSource: (name: string, enabled: boolean) => typedError<null, IdeError>(__TAURI_INVOKE("nuget_enable_source", { name, enabled })),
 	/**  Vulnerable and deprecated packages of the solution's projects (NUG-4). */
 	nugetAudit: () => typedError<PackageAudit, IdeError>(__TAURI_INVOKE("nuget_audit")),
 	/**  Opens the way to a project's user secrets: its `secrets.json`, created if needed (PLT-4). */
@@ -1100,6 +1129,8 @@ export const commands = {
 	diagGcdump: (request: RequestId, pid: number) => typedError<HeapSnapshot, IdeError>(__TAURI_INVOKE("diag_gcdump", { request, pid })),
 	/**  Reports a `.gcdump` file by type. */
 	diagGcdumpRead: (request: RequestId, path: string) => typedError<HeapSnapshot, IdeError>(__TAURI_INVOKE("diag_gcdump_read", { request, path })),
+	/**  What keeps the objects of a `.gcdump` alive: retained size by type and paths from the roots. */
+	diagGcdumpRetention: (request: RequestId, path: string) => typedError<HeapRetention, IdeError>(__TAURI_INVOKE("diag_gcdump_retention", { request, path })),
 	/**  Writes a dump of `pid` (`dotnet-dump collect`). */
 	diagDump: (request: RequestId, pid: number, kind: DumpType) => typedError<IpcPath, IdeError>(__TAURI_INVOKE("diag_dump", { request, pid, kind })),
 	/**  Runs SOS `clrthreads` and `dumpheap -stat` on a dump. */
@@ -1148,6 +1179,17 @@ export const commands = {
 	dotnetRestore: (targets: IpcPath[], clear: IpcPath[], request: RequestId) => typedError<RestoreResult, IdeError>(__TAURI_INVOKE("dotnet_restore", { targets, clear, request })),
 	/**  Adds and removes project references. */
 	dotnetEditReferences: (project: IpcPath, add: IpcPath[], remove: IpcPath[]) => typedError<null, IdeError>(__TAURI_INVOKE("dotnet_edit_references", { project, add, remove })),
+	/**
+	 *  The URI of the IL document for the C# type declared around `pos` in `path` (the first
+	 *  type of the file without a position): a read-only virtual document to open. Library
+	 *  code decompiled by Roslyn shows the implementation assembly, project code its built output.
+	 */
+	dotnetIlUri: (path: IpcPath, pos: {
+	line: number,
+	col: number,
+} | null) => typedError<string, IdeError>(__TAURI_INVOKE("dotnet_il_uri", { path, pos })),
+	/**  The elements, attributes and values the XAML file at `path` can use (CI-16). */
+	dotnetXamlTypes: (path: IpcPath) => typedError<XamlTypes, IdeError>(__TAURI_INVOKE("dotnet_xaml_types", { path })),
 	/**  The browsers installed on this machine. */
 	webBrowsers: () => typedError<Browser[], IdeError>(__TAURI_INVOKE("web_browsers")),
 	/**  The built-in server's URL for `path` (started on first use). */
@@ -2093,6 +2135,8 @@ export type AttachableProcess = {
 	port: number | null,
 	/**  The container it runs in (its name); attached to with netcoredbg inside it (DBG-8). */
 	container: string | null,
+	/**  The SSH configuration (its id) of the host it runs on; attached to with netcoredbg there. */
+	ssh?: string | null,
 };
 
 /**  A package of a project with known vulnerabilities or a deprecation (NUG-4). */
@@ -4699,6 +4743,14 @@ export type HeapReport = {
 	types: HeapType[],
 };
 
+/**  What keeps the objects of a heap snapshot alive. */
+export type HeapRetention = {
+	totalBytes: number,
+	objects: number,
+	/**  Largest retained size first. */
+	types: RetainedType[],
+};
+
 export type HeapSnapshot = {
 	path: IpcPath,
 	report: HeapReport,
@@ -6257,6 +6309,12 @@ export type OpenProject = {
 	current: boolean,
 };
 
+/**  What File › Open… picked: a path on this machine, and whether it is a folder. */
+export type OpenTarget = {
+	path: IpcPath,
+	directory: boolean,
+};
+
 /**  A node of a document outline (Structure tool window, breadcrumbs). */
 export type OutlineItem = {
 	name: string,
@@ -6302,6 +6360,15 @@ export type PackageSearch = {
 	sources: SourceResults[],
 	/**  Errors that are not one source's: a broken `nuget.config`, say. */
 	problems: string[],
+};
+
+/**  A package source of the `nuget.config` hierarchy, from `dotnet nuget list source`. */
+export type PackageSource = {
+	/**  Its key in `nuget.config`: `nuget.org`. */
+	name: string,
+	/**  Its URL or local folder. */
+	url: string,
+	enabled: boolean,
 };
 
 export type PackageSummary = {
@@ -7317,6 +7384,26 @@ export type RestoreResult = {
 
 export type RestoreSeverity = "error" | "warning";
 
+export type RetainedType = {
+	name: string,
+	/**
+	 *  What the collector would free with this type's objects: their own size and that of
+	 *  everything only they keep alive.
+	 */
+	retainedBytes: number,
+	/**  The commonest paths, for the types that retain most; empty for the rest. */
+	paths: RetentionPath[],
+};
+
+/**  A reference path from a GC root to objects of a type, as type names, root first. */
+export type RetentionPath = {
+	/**  How many of the type's objects are reached this way. */
+	count: number,
+	/**  What those objects retain. */
+	retainedBytes: number,
+	frames: string[],
+};
+
 export type ReviewEvent = "approve" | "requestChanges" | "comment";
 
 /**  A file changed across several commits: its content at `before` ↔ at `after`. */
@@ -7981,6 +8068,15 @@ export type Solution = {
 	items: SolutionItem[],
 };
 
+/**
+ *  What Choose Solution… offers: the solutions of `root`, then those in its subfolders, and
+ *  the one in use (none when `root` has none and none was chosen).
+ */
+export type SolutionChoices = {
+	current: IpcPath | null,
+	solutions: IpcPath[],
+};
+
 export type SolutionFormat = 
 /**  The classic text format. */
 "sln" | 
@@ -8013,6 +8109,13 @@ export type SourceResults = {
 	/**  Why this source returned nothing: unreachable, unauthorised. */
 	problems: string[],
 };
+
+/**  Where a new package source is written. */
+export type SourceScope = 
+/**  The user-wide `NuGet.Config`, for every solution. */
+"user" | 
+/**  The `nuget.config` at the project root (created when there is none). */
+"solution";
 
 /**
  *  The Typo inspection's options (IDEA's "Process code / literals / comments");
@@ -8942,6 +9045,38 @@ export type Worktree = {
 	main: boolean,
 	locked: boolean,
 	prunable: boolean,
+};
+
+/**  A property XAML can set, or an attached property (`Grid.Row`). */
+export type XamlProperty = {
+	name: string,
+	/**  `System.Double`, `Avalonia.Layout.HorizontalAlignment`, `System.Int32?`. */
+	type: string,
+	/**  The values of an enum or `bool` property. */
+	values?: string[] | null,
+};
+
+/**  A type XAML can name, with only its own members: `base` leads to the inherited ones. */
+export type XamlType = {
+	namespace: string,
+	name: string,
+	base: string | null,
+	abstract: boolean,
+	properties: XamlProperty[],
+	events: string[],
+	attached: XamlProperty[],
+};
+
+/**  What the XAML of a project can name (CI-16). */
+export type XamlTypes = {
+	namespaces: XmlnsMapping[],
+	types: XamlType[],
+};
+
+/**  An XML namespace a UI framework assembly maps to one of its CLR namespaces. */
+export type XmlnsMapping = {
+	xmlns: string,
+	clrNamespace: string,
 };
 
 /* Tauri Specta runtime */

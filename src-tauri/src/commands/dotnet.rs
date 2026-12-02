@@ -4,7 +4,7 @@ use crate::state::AppState;
 use ide_core::RequestId;
 use ide_core::{IdeError, IdeResult, IpcPath};
 use ide_dotnet::Solution;
-use ide_dotnet::nuget::{InstalledPackages, PackageAudit, PackageSearch};
+use ide_dotnet::nuget::{InstalledPackages, PackageAudit, PackageSearch, PackageSource, SourceScope};
 use ide_dotnet::templates::{ProjectTemplate, TemplateValue};
 use ide_dotnet::testing::{TestEvent, TestProject, TestSelection};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,23 @@ use tauri::{AppHandle, State, Window};
 #[specta::specta]
 pub async fn dotnet_solutions(window: Window, state: State<'_, AppState>) -> IdeResult<Vec<IpcPath>> {
     ide_host::ops::dotnet::dotnet_solutions(&state.host, window.label()).await
+}
+
+/// The solutions Choose Solution… offers: the project root's, then those in its subfolders.
+#[tauri::command]
+#[specta::specta]
+pub async fn dotnet_solution_choices(
+    window: Window,
+    state: State<'_, AppState>,
+) -> IdeResult<ide_dotnet::SolutionChoices> {
+    ide_host::ops::dotnet::dotnet_solution_choices(&state.host, window.label()).await
+}
+
+/// Makes `path`, in the project root or a folder below it, the project's solution.
+#[tauri::command]
+#[specta::specta]
+pub async fn dotnet_use_solution(window: Window, state: State<'_, AppState>, path: IpcPath) -> IdeResult<()> {
+    ide_host::ops::dotnet::dotnet_use_solution(&state.host, window.label(), path).await
 }
 
 /// The folder that opens as the project for the solution file `path` (File › Open Solution…,
@@ -53,9 +70,10 @@ pub async fn dotnet_solution(window: Window, state: State<'_, AppState>, path: I
     ide_host::ops::dotnet::dotnet_solution(&state.host, window.label(), path).await
 }
 
-/// Searches the package sources of the project's `nuget.config`.
+/// Searches the package sources of the project's `nuget.config` (`sources`: only those; none: all enabled).
 #[tauri::command]
 #[specta::specta]
+#[allow(clippy::too_many_arguments)]
 pub async fn nuget_search(
     window: Window,
     state: State<'_, AppState>,
@@ -63,8 +81,9 @@ pub async fn nuget_search(
     prerelease: bool,
     skip: u32,
     take: u32,
+    sources: Vec<String>,
 ) -> IdeResult<PackageSearch> {
-    ide_host::ops::dotnet::nuget_search(&state.host, window.label(), query, prerelease, skip, take).await
+    ide_host::ops::dotnet::nuget_search(&state.host, window.label(), query, prerelease, skip, take, sources).await
 }
 
 /// Every version of package `id`, newest first.
@@ -75,8 +94,9 @@ pub async fn nuget_versions(
     state: State<'_, AppState>,
     id: String,
     prerelease: bool,
+    sources: Vec<String>,
 ) -> IdeResult<Vec<String>> {
-    ide_host::ops::dotnet::nuget_versions(&state.host, window.label(), id, prerelease).await
+    ide_host::ops::dotnet::nuget_versions(&state.host, window.label(), id, prerelease, sources).await
 }
 
 /// The packages of every project of the solution; `outdated` adds the latest versions.
@@ -87,8 +107,60 @@ pub async fn nuget_installed(
     state: State<'_, AppState>,
     outdated: bool,
     prerelease: bool,
+    sources: Vec<String>,
 ) -> IdeResult<InstalledPackages> {
-    ide_host::ops::dotnet::nuget_installed(&state.host, window.label(), outdated, prerelease).await
+    ide_host::ops::dotnet::nuget_installed(&state.host, window.label(), outdated, prerelease, sources).await
+}
+
+/// The package sources in effect at the project root.
+#[tauri::command]
+#[specta::specta]
+pub async fn nuget_sources(window: Window, state: State<'_, AppState>) -> IdeResult<Vec<PackageSource>> {
+    ide_host::ops::dotnet::nuget_sources(&state.host, window.label()).await
+}
+
+/// Adds a package source to the user-wide or the solution's `nuget.config`.
+#[tauri::command]
+#[specta::specta]
+pub async fn nuget_add_source(
+    window: Window,
+    state: State<'_, AppState>,
+    name: String,
+    url: String,
+    scope: SourceScope,
+) -> IdeResult<()> {
+    ide_host::ops::dotnet::nuget_add_source(&state.host, window.label(), name, url, scope).await
+}
+
+/// Points package source `name` at `url`.
+#[tauri::command]
+#[specta::specta]
+pub async fn nuget_update_source(
+    window: Window,
+    state: State<'_, AppState>,
+    name: String,
+    url: String,
+) -> IdeResult<()> {
+    ide_host::ops::dotnet::nuget_update_source(&state.host, window.label(), name, url).await
+}
+
+/// Removes package source `name`.
+#[tauri::command]
+#[specta::specta]
+pub async fn nuget_remove_source(window: Window, state: State<'_, AppState>, name: String) -> IdeResult<()> {
+    ide_host::ops::dotnet::nuget_remove_source(&state.host, window.label(), name).await
+}
+
+/// Enables or disables package source `name`.
+#[tauri::command]
+#[specta::specta]
+pub async fn nuget_enable_source(
+    window: Window,
+    state: State<'_, AppState>,
+    name: String,
+    enabled: bool,
+) -> IdeResult<()> {
+    ide_host::ops::dotnet::nuget_enable_source(&state.host, window.label(), name, enabled).await
 }
 
 /// The publish profiles of `project` (BLD-6).
@@ -441,4 +513,29 @@ pub async fn dotnet_edit_references(
     remove: Vec<IpcPath>,
 ) -> IdeResult<()> {
     ide_host::ops::dotnet::dotnet_edit_references(&state.host, window.label(), project, add, remove).await
+}
+
+/// The URI of the IL document for the C# type declared around `pos` in `path` (the first
+/// type of the file without a position): a read-only virtual document to open. Library
+/// code decompiled by Roslyn shows the implementation assembly, project code its built output.
+#[tauri::command]
+#[specta::specta]
+pub async fn dotnet_il_uri(
+    window: Window,
+    state: State<'_, AppState>,
+    path: IpcPath,
+    pos: Option<ide_core::Pos>,
+) -> IdeResult<String> {
+    ide_host::ops::il::dotnet_il_uri(&state.host, window.label(), path, pos).await
+}
+
+/// The elements, attributes and values the XAML file at `path` can use (CI-16).
+#[tauri::command]
+#[specta::specta]
+pub async fn dotnet_xaml_types(
+    window: Window,
+    state: State<'_, AppState>,
+    path: IpcPath,
+) -> IdeResult<ide_dotnet::helper::XamlTypes> {
+    ide_host::ops::xaml::dotnet_xaml_types(&state.host, window.label(), path).await
 }

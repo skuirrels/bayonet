@@ -5,9 +5,10 @@ use crate::rpc::Dispatcher;
 use ide_core::RequestId;
 use ide_core::{IdeError, IdeResult, IpcPath};
 use ide_dotnet::Solution;
-use ide_dotnet::nuget::{self, InstalledPackages, PackageAudit, PackageSearch};
+use ide_dotnet::nuget::{self, InstalledPackages, PackageAudit, PackageSearch, PackageSource, SourceScope};
 use ide_dotnet::templates::{self, ProjectTemplate, TemplateValue};
 use ide_dotnet::testing::{self, SessionRequest, TestApp, TestEvent, TestPhase, TestProject, TestSelection};
+use ide_dotnet::vstest::{self, VsTestProject};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -17,6 +18,18 @@ use super::Channel;
 pub async fn dotnet_solutions(host: &Host, window: &str) -> IdeResult<Vec<IpcPath>> {
     let root = host.project(window)?.root.clone();
     host.blocking(move || Ok(ide_dotnet::find(&root).into_iter().map(IpcPath::from).collect())).await
+}
+
+/// The solutions Choose Solution… offers: the project root's, then those in its subfolders.
+pub async fn dotnet_solution_choices(host: &Host, window: &str) -> IdeResult<ide_dotnet::SolutionChoices> {
+    let root = host.project(window)?.root.clone();
+    host.blocking(move || Ok(ide_dotnet::solution_choices(&root))).await
+}
+
+/// Makes `path`, in the project root or a folder below it, the project's solution.
+pub async fn dotnet_use_solution(host: &Host, window: &str, path: IpcPath) -> IdeResult<()> {
+    let root = host.project(window)?.root.clone();
+    host.blocking(move || ide_dotnet::choose_solution_in(&root, &PathBuf::from(path))).await
 }
 
 /// The solution at `path`: its folders, projects and solution items.
@@ -73,7 +86,9 @@ pub fn dotnet_xaml_preview_update(request: RequestId, text: String) -> bool {
     ide_dotnet::avalonia::update(request.0.into(), text)
 }
 
-/// Searches the package sources of the project's `nuget.config` (`skip` / `take` page).
+/// Searches the package sources of the project's `nuget.config` (`skip` / `take` page);
+/// `sources` (URLs or names) limits it to those, none means every enabled one.
+#[allow(clippy::too_many_arguments)]
 pub async fn nuget_search(
     host: &Host,
     window: &str,
@@ -81,37 +96,116 @@ pub async fn nuget_search(
     prerelease: bool,
     skip: u32,
     take: u32,
+    sources: Vec<String>,
 ) -> IdeResult<PackageSearch> {
     let (root, dotnet, env) = dotnet_of(host, window)?;
     host.blocking(move || {
-        let out = nuget::run(dotnet.as_deref(), &env, &root, &nuget::search_args(&query, prerelease, skip, take))?;
-        nuget::parse_search(&out)
+        let args = nuget::search_args(&query, prerelease, skip, take, &sources);
+        nuget::parse_search(&nuget::run(dotnet.as_deref(), &env, &root, &args)?)
     })
     .await
 }
 
-/// Every version of package `id`, newest first.
-pub async fn nuget_versions(host: &Host, window: &str, id: String, prerelease: bool) -> IdeResult<Vec<String>> {
+/// Every version of package `id`, newest first, on `sources` (none: every enabled one).
+pub async fn nuget_versions(
+    host: &Host,
+    window: &str,
+    id: String,
+    prerelease: bool,
+    sources: Vec<String>,
+) -> IdeResult<Vec<String>> {
     let (root, dotnet, env) = dotnet_of(host, window)?;
     host.blocking(move || {
-        nuget::parse_versions(&nuget::run(dotnet.as_deref(), &env, &root, &nuget::versions_args(&id, prerelease))?)
+        let args = nuget::versions_args(&id, prerelease, &sources);
+        nuget::parse_versions(&nuget::run(dotnet.as_deref(), &env, &root, &args)?)
     })
     .await
 }
 
 /// The packages of every project of the solution at the root (else of the root's
-/// project); `outdated` asks the sources for the latest versions too.
+/// project); `outdated` asks the sources (`sources`, else every enabled one) for the latest versions too.
 pub async fn nuget_installed(
     host: &Host,
     window: &str,
     outdated: bool,
     prerelease: bool,
+    sources: Vec<String>,
 ) -> IdeResult<InstalledPackages> {
     let (root, dotnet, env) = dotnet_of(host, window)?;
     host.blocking(move || {
         let target = ide_dotnet::find(&root).into_iter().next().unwrap_or_else(|| root.clone());
-        let out = nuget::run(dotnet.as_deref(), &env, &root, &nuget::list_args(&target, outdated, prerelease))?;
-        Ok(nuget::with_central_packages(nuget::parse_list(&out)?))
+        let args = nuget::list_args(&target, outdated, prerelease, &sources);
+        Ok(nuget::with_central_packages(nuget::parse_list(&nuget::run(dotnet.as_deref(), &env, &root, &args)?)?))
+    })
+    .await
+}
+
+/// The package sources in effect at the project root (its `nuget.config` hierarchy).
+pub async fn nuget_sources(host: &Host, window: &str) -> IdeResult<Vec<PackageSource>> {
+    let (root, dotnet, env) = dotnet_of(host, window)?;
+    host.blocking(move || {
+        Ok(nuget::parse_sources(&nuget::run(dotnet.as_deref(), &env, &root, &nuget::list_sources_args())?))
+    })
+    .await
+}
+
+/// Adds package source `url` as `name`, to the user-wide config or the root's `nuget.config`.
+pub async fn nuget_add_source(
+    host: &Host,
+    window: &str,
+    name: String,
+    url: String,
+    scope: SourceScope,
+) -> IdeResult<()> {
+    let (root, dotnet, env) = dotnet_of(host, window)?;
+    if name.trim().is_empty() || url.trim().is_empty() {
+        return Err(IdeError::invalid("enter a name and a URL or folder"));
+    }
+    host.blocking(move || {
+        let config = match scope {
+            SourceScope::User => nuget::user_config().ok_or_else(|| IdeError::not_found("no user NuGet.Config"))?,
+            SourceScope::Solution => nuget::solution_config(&root),
+        };
+        if !config.exists() {
+            if let Some(dir) = config.parent() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| IdeError::new(ide_core::error::ErrorKind::Io, format!("{}: {e}", dir.display())))?;
+            }
+            std::fs::write(&config, nuget::EMPTY_CONFIG)
+                .map_err(|e| IdeError::new(ide_core::error::ErrorKind::Io, format!("{}: {e}", config.display())))?;
+        }
+        nuget::run(dotnet.as_deref(), &env, &root, &nuget::add_source_args(&name, &url, &config)).map(|_| ())
+    })
+    .await
+}
+
+/// Points package source `name` at `url`.
+pub async fn nuget_update_source(host: &Host, window: &str, name: String, url: String) -> IdeResult<()> {
+    let (root, dotnet, env) = dotnet_of(host, window)?;
+    if url.trim().is_empty() {
+        return Err(IdeError::invalid("enter a URL or folder"));
+    }
+    host.blocking(move || {
+        nuget::run(dotnet.as_deref(), &env, &root, &nuget::update_source_args(&name, &url)).map(|_| ())
+    })
+    .await
+}
+
+/// Removes package source `name` from the config files that define it.
+pub async fn nuget_remove_source(host: &Host, window: &str, name: String) -> IdeResult<()> {
+    let (root, dotnet, env) = dotnet_of(host, window)?;
+    host.blocking(move || {
+        nuget::run(dotnet.as_deref(), &env, &root, &nuget::source_command_args("remove", &name)).map(|_| ())
+    })
+    .await
+}
+
+/// Enables or disables package source `name`.
+pub async fn nuget_enable_source(host: &Host, window: &str, name: String, enabled: bool) -> IdeResult<()> {
+    let (root, dotnet, env) = dotnet_of(host, window)?;
+    let verb = if enabled { "enable" } else { "disable" };
+    host.blocking(move || {
+        nuget::run(dotnet.as_deref(), &env, &root, &nuget::source_command_args(verb, &name)).map(|_| ())
     })
     .await
 }
@@ -281,7 +375,7 @@ pub async fn dotnet_migrate_solution(host: &Host, window: &str, solution: IpcPat
             ));
         }
         nuget::run(dotnet.as_deref(), &env, &root, &templates::sln_migrate_args(&solution))?;
-        ide_dotnet::solution_replaced(&solution, &target)?;
+        ide_dotnet::solution_replaced(&root, &solution, &target)?;
         Ok(IpcPath::from(target))
     })
     .await
@@ -786,23 +880,40 @@ async fn tests_inner(
         let phase =
             |phase, message: Option<String>| TestEvent::Phase { project: Some(project.clone()), phase, message };
         send(phase(if run { TestPhase::Running } else { TestPhase::Discovering }, None));
-        let mut app = match test_app(&dotnet, env, &t.project).await {
-            Ok(app) => app,
+        let dir = t.project.parent().map(Path::to_path_buf).unwrap_or_default();
+        let report_name = format!(
+            "{}.cobertura.xml",
+            t.project.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+        );
+        let mut app = match test_target(&dotnet, env, &t.project).await {
+            Ok(TestTarget::Mtp(app)) => app,
+            Ok(TestTarget::VsTest(target)) => {
+                let report = coverage.map(|out| out.join(&report_name));
+                // Only this run's report counts: the collector may write none.
+                if let Some(old) = &report {
+                    let _ = std::fs::remove_file(old);
+                }
+                let result = vstest_project(&target, run, &t.uids, report.as_deref(), debug, token, on_event).await;
+                if let Some(report) = report.filter(|r| r.is_file()) {
+                    send(TestEvent::Coverage { project: project.clone(), report: report.into() });
+                }
+                match result {
+                    Ok(()) => send(phase(TestPhase::Finished, None)),
+                    Err(e) if e.kind == ide_core::error::ErrorKind::Cancelled => return Err(e),
+                    Err(e) => send(phase(TestPhase::Failed, Some(e.message))),
+                }
+                continue;
+            }
             Err(e) => {
                 send(phase(TestPhase::Failed, Some(e.message)));
                 continue;
             }
         };
         let request = if run { SessionRequest::Run(t.uids.clone()) } else { SessionRequest::Discover };
-        let dir = t.project.parent().map(Path::to_path_buf).unwrap_or_default();
         // Projects without the coverage extension run without coverage (the window says so).
         let report = coverage.filter(|_| testing::has_coverage_extension(&dir)).map(|out| {
-            let name = format!(
-                "{}.cobertura.xml",
-                t.project.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
-            );
-            app.args = testing::coverage_args(out, &name);
-            out.join(name)
+            app.args = testing::coverage_args(out, &report_name);
+            out.join(&report_name)
         });
         app.wait_for_debugger = debug;
         let out = on_event.clone();
@@ -841,8 +952,15 @@ async fn tests_inner(
     Ok(())
 }
 
-/// The built test app of `project`: its `TargetPath` (first target framework when it has several).
-async fn test_app(dotnet: &Path, env: &Env, project: &Path) -> IdeResult<TestApp> {
+/// How a test project's tests are reached.
+enum TestTarget {
+    /// A Microsoft.Testing.Platform app, driven in server mode.
+    Mtp(TestApp),
+    VsTest(VsTestProject),
+}
+
+/// The built tests of `project`: its `TargetPath` (first target framework when it has several).
+async fn test_target(dotnet: &Path, env: &Env, project: &Path) -> IdeResult<TestTarget> {
     let names = ["TargetPath", "IsTestingPlatformApplication"];
     let mut args: Vec<String> = vec!["msbuild".into(), project.to_string_lossy().into_owned()];
     args.extend(names.iter().map(|n| format!("-getProperty:{n}")));
@@ -852,9 +970,8 @@ async fn test_app(dotnet: &Path, env: &Env, project: &Path) -> IdeResult<TestApp
             .await
             .map_err(|e| IdeError::internal(e.to_string()))??
     };
-    if info.target_frameworks.len() > 1
-        && let Some(first) = info.target_frameworks.first()
-    {
+    let framework = info.target_frameworks.first().filter(|_| info.target_frameworks.len() > 1).cloned();
+    if let Some(first) = &framework {
         args.push(format!("-p:TargetFramework={first}"));
     }
     let dir = project.parent().unwrap_or(project);
@@ -871,19 +988,61 @@ async fn test_app(dotnet: &Path, env: &Env, project: &Path) -> IdeResult<TestApp
         return Err(IdeError::not_found(format!("{} has no built test assembly", project.display())));
     }
     if !get("IsTestingPlatformApplication").eq_ignore_ascii_case("true") {
-        return Err(IdeError::new(
-            ide_core::error::ErrorKind::Unavailable,
-            "this project runs on VSTest; only Microsoft.Testing.Platform test projects are supported so far",
-        ));
+        return Ok(TestTarget::VsTest(VsTestProject {
+            dotnet: dotnet.to_path_buf(),
+            project: project.to_path_buf(),
+            assembly: PathBuf::from(assembly),
+            framework,
+            env: env.clone(),
+        }));
     }
-    Ok(TestApp {
+    Ok(TestTarget::Mtp(TestApp {
         dotnet: dotnet.to_path_buf(),
         assembly: PathBuf::from(assembly),
         cwd: dir.to_path_buf(),
         env: Vec::new(),
         args: Vec::new(),
         wait_for_debugger: false,
-    })
+    }))
+}
+
+/// Discovers or runs the tests of a VSTest project; a run's results arrive when it ends.
+async fn vstest_project(
+    target: &VsTestProject,
+    run: bool,
+    uids: &[String],
+    coverage: Option<&Path>,
+    debug: bool,
+    token: &ide_core::CancellationToken,
+    on_event: &Channel<TestEvent>,
+) -> IdeResult<()> {
+    let project = IpcPath::from(target.project.as_path());
+    let dir = target.project.parent().map(Path::to_path_buf).unwrap_or_default();
+    let (out, out_project) = (on_event.clone(), project.clone());
+    let on_output = move |line| {
+        let _ = out.send(TestEvent::Output { project: Some(out_project.clone()), line });
+    };
+    let mut tests = if run {
+        let options = vstest::RunOptions {
+            uids: uids.to_vec(),
+            coverage: coverage.map(Path::to_path_buf),
+            wait_for_debugger: debug,
+        };
+        let (started, started_project) = (on_event.clone(), project.clone());
+        vstest::run(target, &options, token, on_output, move |pid| {
+            let _ = started.send(TestEvent::Debug { project: started_project.clone(), pid });
+        })
+        .await?
+    } else {
+        vstest::discover(target, token, on_output).await?
+    };
+    if !run {
+        testing::resolve_locations(&dir, &mut tests);
+    }
+    if !tests.is_empty() {
+        let _ = on_event.send(TestEvent::Tests { project, tests });
+    }
+    Ok(())
 }
 
 /// Runs `dotnet <args>`, calling `on_line` per output line; the exit code (cancellation kills it).
@@ -1021,14 +1180,28 @@ pub(crate) fn register(d: &mut Dispatcher) {
         .await
     });
     d.add("nuget_search", |c| async move {
-        nuget_search(&c.host, &c.window, c.arg("query")?, c.arg("prerelease")?, c.arg("skip")?, c.arg("take")?).await
+        let sources = c.arg::<Option<Vec<String>>>("sources")?.unwrap_or_default();
+        nuget_search(&c.host, &c.window, c.arg("query")?, c.arg("prerelease")?, c.arg("skip")?, c.arg("take")?, sources)
+            .await
     });
-    d.add(
-        "nuget_versions",
-        |c| async move { nuget_versions(&c.host, &c.window, c.arg("id")?, c.arg("prerelease")?).await },
-    );
+    d.add("nuget_versions", |c| async move {
+        let sources = c.arg::<Option<Vec<String>>>("sources")?.unwrap_or_default();
+        nuget_versions(&c.host, &c.window, c.arg("id")?, c.arg("prerelease")?, sources).await
+    });
     d.add("nuget_installed", |c| async move {
-        nuget_installed(&c.host, &c.window, c.arg("outdated")?, c.arg("prerelease")?).await
+        let sources = c.arg::<Option<Vec<String>>>("sources")?.unwrap_or_default();
+        nuget_installed(&c.host, &c.window, c.arg("outdated")?, c.arg("prerelease")?, sources).await
+    });
+    d.add("nuget_sources", |c| async move { nuget_sources(&c.host, &c.window).await });
+    d.add("nuget_add_source", |c| async move {
+        nuget_add_source(&c.host, &c.window, c.arg("name")?, c.arg("url")?, c.arg("scope")?).await
+    });
+    d.add("nuget_update_source", |c| async move {
+        nuget_update_source(&c.host, &c.window, c.arg("name")?, c.arg("url")?).await
+    });
+    d.add("nuget_remove_source", |c| async move { nuget_remove_source(&c.host, &c.window, c.arg("name")?).await });
+    d.add("nuget_enable_source", |c| async move {
+        nuget_enable_source(&c.host, &c.window, c.arg("name")?, c.arg("enabled")?).await
     });
     d.add("dotnet_publish_profiles", |c| async move {
         dotnet_publish_profiles(&c.host, &c.window, c.arg("project")?).await
@@ -1046,5 +1219,7 @@ pub(crate) fn register(d: &mut Dispatcher) {
     });
     d.add("nuget_remove", |c| async move { nuget_remove(&c.host, &c.window, c.arg("projects")?, c.arg("id")?).await });
     d.add("dotnet_solutions", |c| async move { dotnet_solutions(&c.host, &c.window).await });
+    d.add("dotnet_solution_choices", |c| async move { dotnet_solution_choices(&c.host, &c.window).await });
+    d.add("dotnet_use_solution", |c| async move { dotnet_use_solution(&c.host, &c.window, c.arg("path")?).await });
     d.add("dotnet_solution", |c| async move { dotnet_solution(&c.host, &c.window, c.arg("path")?).await });
 }
