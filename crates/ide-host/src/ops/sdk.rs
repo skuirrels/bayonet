@@ -18,6 +18,8 @@ fn join_err(e: impl std::fmt::Display) -> IdeError {
 pub struct LocatedTools {
     pub tools: Vec<ide_sdk::locate::LocatedTool>,
     pub compile_dir: ide_core::IpcPath,
+    /// macOS SDK for `clang -isysroot`; absent off macOS or when no SDK is installed.
+    pub macos_sysroot: Option<ide_core::IpcPath>,
 }
 
 /// Installed interpreters / toolchains of `kind`; project-local ones first.
@@ -181,6 +183,7 @@ pub async fn sdk_locate_tools(
     tokio::task::spawn_blocking(move || LocatedTools {
         tools: ide_sdk::locate::locate_tools(&names, near.as_deref()),
         compile_dir: ide_sdk::locate::compile_dir().into(),
+        macos_sysroot: ide_sdk::locate::macos_sysroot().map(Into::into),
     })
     .await
     .map_err(join_err)
