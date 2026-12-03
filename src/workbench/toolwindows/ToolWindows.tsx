@@ -748,6 +748,9 @@ function ToolWindowView({ tw, hidden }: { tw: ToolWindowContribution; hidden: bo
       const root = ref.current;
       if (!root) return;
       const body = root.querySelector<HTMLElement>("[data-toolwindow-body]");
+      // Content that focused a field of its own as it showed (⌘K's commit message) keeps it.
+      const active = document.activeElement;
+      if (active && active !== root && active !== body && body?.contains(active)) return;
       // Like IDEA, activation focuses the content (a field, list or tree), never a button or
       // link: a scripted focus on one draws its focus ring (an empty view's "New…" link).
       const contentTarget = () =>
