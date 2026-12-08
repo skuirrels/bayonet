@@ -138,7 +138,7 @@ const ICONS = {
   "file-d": "openidea/fileTypes/d",
   "file-prisma": "openidea/fileTypes/prisma",
   "file-slint": "openidea/fileTypes/slint",
-  "file-dart": "openidea/fileTypes/dart",
+  "file-dart": "fileTypes/dart",
   "file-elixir": "openidea/fileTypes/elixir",
   "file-erlang": "openidea/fileTypes/erlang",
   "file-haskell": "openidea/fileTypes/haskell",
