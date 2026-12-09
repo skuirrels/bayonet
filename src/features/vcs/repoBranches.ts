@@ -296,7 +296,7 @@ export function buildMultiRepoRows({
     const local = sortLocal(list, favorites);
     const recentList = q || !showRecent ? [] : recentLocal(local, recent);
     const name = currentRepo.name;
-    const recentRows = branchRows(currentRepo, recentList, "recent", 1);
+    const recentRows = branchRows(currentRepo, recentList, "recent", 1, false);
     group(groups, "repo:recent", tx`Recent Branches in ${name}`, recentRows, true);
     group(
       groups,
