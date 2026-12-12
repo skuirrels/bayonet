@@ -376,3 +376,18 @@
   flex-direction: column;
   gap: 4px;
 }
+
+:global(:root[data-form-factor="phone"]) {
+  .tableToolbar {
+    --size-icon-button-small: var(--h-list-row);
+  }
+  .tableToolbar > .search {
+    flex: 1 1 112px;
+    min-width: 0;
+  }
+  .table :is(th, td) {
+    padding-inline: var(--space-1-5);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
