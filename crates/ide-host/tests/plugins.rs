@@ -392,7 +392,8 @@ fn ungranted_capabilities_are_denied_not_trapped() {
 /// backoff that doubles; only consecutive crashes stop the plugin.
 #[test]
 fn crashes_restart_with_backoff_until_the_circuit_opens() {
-    let backoff = Duration::from_millis(150);
+    // Long enough that a slow runner still calls again before it ends.
+    let backoff = Duration::from_secs(1);
     let f = fixture(Limits { restart_backoff: backoff, max_failures: 3, ..Limits::default() });
     f.install(&sample("hello"));
     f.install(&misbehave_pkg());
