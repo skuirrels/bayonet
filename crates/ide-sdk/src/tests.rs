@@ -2089,3 +2089,25 @@ fn file_runtime_uses_nearest_virtualenv_and_explicit_project_settings_win() {
     settings.languages.python.interpreter = "selected/python".into();
     assert_eq!(crate::apply::python_interpreter_near(root, Some(&near), &settings), Some(root.join("selected/python")));
 }
+
+#[test]
+fn vtsls_uses_the_selected_typescript_instead_of_its_bundled_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("node_modules/typescript/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("tsserver.js"), "").unwrap();
+    let options = |version: &str| {
+        let mut s = Settings::default();
+        s.languages.typescript.version = version.into();
+        let mut cfg = server("vtsls");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+        serde_json::to_value(cfg.initialization_options).unwrap()
+    };
+    // vtsls only reads `typescript.tsdk` when `vtsls.autoUseWorkspaceTsdk` is on.
+    for version in ["workspace", lib.to_string_lossy().as_ref()] {
+        let opts = options(version);
+        assert_eq!(opts["typescript"]["tsdk"], lib.to_string_lossy().as_ref(), "{version}");
+        assert_eq!(opts["vtsls"]["autoUseWorkspaceTsdk"], true, "{version}");
+    }
+    assert!(options("bundled").pointer("/vtsls/autoUseWorkspaceTsdk").is_none());
+}
