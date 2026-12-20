@@ -69,7 +69,8 @@ impl Fixture {
     fn push_from_other(&self, bare: &Path, rel: &str, content: &str) {
         let other = self.tmp.path().join(format!("other-{}", rel.replace('/', "_")));
         if !other.exists() {
-            git_in(self.tmp.path(), &["clone", "-q", bare.to_str().unwrap(), other.to_str().unwrap()]);
+            let (bare, other_dir) = (bare.to_str().unwrap(), other.to_str().unwrap());
+            git_in(self.tmp.path(), &["clone", "-q", "-c", "core.autocrlf=false", bare, other_dir]);
             configure(&other);
         }
         git_in(&other, &["pull", "-q", "--rebase"]);
@@ -502,6 +503,37 @@ fn rebase_and_merge_onto_a_branch_named_like_a_tag_use_the_branch() {
 }
 
 #[test]
+fn merge_and_rebase_record_the_branch_name_git_would_show() {
+    let (fx, _bare) = Fixture::with_origin();
+    fx.git(&["switch", "-q", "-c", "topic"]);
+    fx.write("t.txt", "t\n");
+    fx.commit_all("topic");
+    fx.git(&["push", "-q", "origin", "topic"]);
+    fx.git(&["switch", "-q", "main"]);
+    fx.write("m.txt", "m\n");
+    fx.commit_all("main");
+    let repo = fx.repo();
+    let subject = || fx.git(&["log", "-1", "--format=%s"]);
+
+    repo.merge("refs/heads/topic").unwrap();
+    assert_eq!(subject(), "Merge branch 'topic'");
+    fx.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    repo.merge("refs/remotes/origin/topic").unwrap();
+    assert_eq!(subject(), "Merge remote-tracking branch 'origin/topic'");
+    fx.git(&["reset", "-q", "--hard", "HEAD~1"]);
+
+    repo.rebase("refs/heads/topic").unwrap();
+    let reflog = fx.git(&["reflog", "--format=%gs"]);
+    assert!(reflog.contains("rebase (start): checkout topic"), "{reflog}");
+    fx.git(&["reset", "-q", "--hard", "ORIG_HEAD"]);
+
+    // A tag of the same name makes the short name ambiguous: the full ref stays.
+    fx.git(&["tag", "topic", "main~1"]);
+    repo.merge("refs/heads/topic").unwrap();
+    assert_eq!(subject(), "Merge branch 'refs/heads/topic'");
+}
+
+#[test]
 fn interactive_rebase_edit_stops_for_amend() {
     let (fx, ids) = linear();
     let repo = fx.repo();
@@ -631,6 +663,73 @@ fn update_with_rebase_keeps_a_file_added_then_deleted_added_to_the_index() {
     fx.repo().pull(true, &cancel, &out).unwrap();
     assert!(fx.exists("remote.txt"));
     assert!(fx.git(&["status", "--porcelain", "--", "ad.txt"]).starts_with('A'), "still added");
+}
+
+/// Submodules `dirty` and `moved` (each with commits "one" and "two", at "two") committed in
+/// the clone of [`Fixture::with_origin`] and pushed; then `dirty` gets an uncommitted edit of a
+/// tracked file plus an untracked file, and `moved` is checked out at "one". Returns the commit
+/// the superproject records for `moved`.
+fn with_changed_submodules(fx: &Fixture) -> String {
+    for name in ["dirty", "moved"] {
+        let lib = fx.tmp.path().join(format!("lib-{name}"));
+        std::fs::create_dir(&lib).unwrap();
+        git_in(&lib, &["init", "-q"]);
+        configure(&lib);
+        std::fs::write(lib.join("f.txt"), "one\n").unwrap();
+        git_in(&lib, &["add", "-A"]);
+        git_in(&lib, &["commit", "-q", "-m", "one"]);
+        std::fs::write(lib.join("f.txt"), "two\n").unwrap();
+        git_in(&lib, &["commit", "-q", "-am", "two"]);
+        let url = lib.to_str().unwrap();
+        fx.git(&["-c", "protocol.file.allow=always", "-c", "core.autocrlf=false", "submodule", "add", "-q", url, name]);
+        configure(&fx.path(name));
+    }
+    fx.commit_all("submodules");
+    fx.git(&["push", "-q", "origin", "main"]);
+    let recorded = git_in(&fx.path("moved"), &["rev-parse", "HEAD"]);
+    fx.write("dirty/f.txt", "edited\n");
+    fx.write("dirty/untracked.txt", "u\n");
+    git_in(&fx.path("moved"), &["checkout", "-q", "HEAD~1"]);
+    recorded
+}
+
+/// git lists submodules at another commit or with changes inside among the superproject's
+/// changes, but its stash leaves them in place, so Update Project has nothing to put aside (#3632).
+#[test]
+fn update_with_changed_submodules_and_no_other_local_changes() {
+    for (rebase, earlier_stash) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (fx, bare) = Fixture::with_origin();
+        let recorded = with_changed_submodules(&fx);
+        if earlier_stash {
+            fx.write("a.txt", "stashed\n");
+            fx.git(&["stash", "push", "-q", "-m", "earlier"]);
+        }
+        fx.push_from_other(&bare, "remote.txt", "r\n");
+        let repo = fx.repo();
+        let (cancel, out) = quiet();
+        repo.pull(rebase, &cancel, &out).unwrap_or_else(|e| panic!("rebase={rebase} stash={earlier_stash}: {e}"));
+        assert!(fx.exists("remote.txt"));
+        assert_eq!(fx.read("dirty/f.txt"), "edited\n");
+        assert_ne!(git_in(&fx.path("moved"), &["rev-parse", "HEAD"]), recorded);
+        let stashes = fx.git(&["stash", "list"]);
+        assert_eq!(stashes.lines().count(), usize::from(earlier_stash), "{stashes}");
+        assert!(!fx.dir.join(".git/openidea-saved-changes").exists());
+    }
+}
+
+#[test]
+fn rollback_changed_submodules_restores_the_recorded_commit_and_tracked_files() {
+    for whole_root in [false, true] {
+        let (fx, _bare) = Fixture::with_origin();
+        let recorded = with_changed_submodules(&fx);
+        let repo = fx.repo();
+        let paths = if whole_root { vec![fx.dir.clone()] } else { vec![fx.path("dirty"), fx.path("moved")] };
+        repo.discard(&paths).unwrap();
+        assert_eq!(fx.read("dirty/f.txt"), "two\n", "whole_root={whole_root}");
+        assert_eq!(git_in(&fx.path("moved"), &["rev-parse", "HEAD"]), recorded);
+        assert_eq!(fx.read("dirty/untracked.txt"), "u\n", "untracked files of a submodule are kept");
+        assert_eq!(fx.git(&["status", "--porcelain", "--ignore-submodules=untracked"]), "");
+    }
 }
 
 #[test]
@@ -774,12 +873,18 @@ fn fetch_prunes_deleted_remote_branches() {
     let (fx, bare) = Fixture::with_origin();
     fx.git(&["push", "-q", "origin", "main:gone"]);
     fx.git(&["fetch", "-q"]);
+    fx.git(&["checkout", "-q", "-b", "feature", "--track", "origin/gone"]);
     let repo = fx.repo();
+    let upstream = || repo.branches().unwrap().into_iter().find(|b| b.name == "feature").and_then(|b| b.upstream);
     assert!(repo.branches().unwrap().iter().any(|b| b.name == "origin/gone"));
+    assert_eq!(upstream().as_deref(), Some("origin/gone"));
     git_in(&bare, &["branch", "-D", "gone"]);
     let (cancel, out) = quiet();
     repo.fetch(&cancel, &out).unwrap();
     assert!(!repo.branches().unwrap().iter().any(|b| b.name == "origin/gone"));
+    // The branch that tracked it no longer counts as tracking, as in IDEA.
+    assert_eq!(upstream(), None);
+    assert_eq!(repo.branch_info().unwrap().upstream, None);
 }
 
 #[test]
@@ -951,15 +1056,71 @@ fn branch_create_checkout_merge_rebase_delete() {
 }
 
 #[test]
-fn new_branch_from_remote_branch_tracks_it() {
-    let (fx, _bare) = Fixture::with_origin();
+fn branch_overwrite_preserves_the_ref_if_checkout_fails() {
+    let fx = Fixture::new();
+    fx.write("a.txt", "base\n");
+    let base = fx.commit_all("base");
+    fx.write("a.txt", "main\n");
+    let tip = fx.commit_all("main");
+    let repo = fx.repo();
+    repo.create_branch("topic", None, false).unwrap();
+
+    repo.create_branch_with_overwrite("topic", Some(&base), false, true).unwrap();
+    assert_eq!(fx.git(&["rev-parse", "topic"]), base);
+    assert_eq!(fx.git(&["rev-parse", "HEAD"]), tip);
+
+    repo.create_branch_with_overwrite("topic", Some(&tip), false, true).unwrap();
+    fx.write("a.txt", "dirty\n");
+    assert!(repo.create_branch_with_overwrite("topic", Some(&base), true, true).is_err());
+    assert_eq!(fx.git(&["rev-parse", "topic"]), tip);
+    assert_eq!(repo.branch_info().unwrap().head.as_deref(), Some("main"));
+    assert_eq!(fx.read("a.txt"), "dirty\n");
+
+    fx.write("a.txt", "main\n");
+    repo.create_branch_with_overwrite("topic", Some(&base), true, true).unwrap();
+    assert_eq!(repo.branch_info().unwrap().head.as_deref(), Some("topic"));
+    assert_eq!(fx.git(&["rev-parse", "HEAD"]), base);
+
+    repo.create_branch_with_overwrite("topic", Some(&tip), true, true).unwrap();
+    assert_eq!(fx.git(&["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn new_branch_from_remote_branch_tracks_it_only_under_the_same_name() {
+    let (fx, bare) = Fixture::with_origin();
     fx.git(&["push", "-q", "origin", "main:release"]);
     fx.git(&["fetch", "-q"]);
     let repo = fx.repo();
+    let upstream = |name: &str| {
+        repo.branches().unwrap().into_iter().find(|b| b.name == name && !b.remote).and_then(|b| b.upstream)
+    };
+
+    repo.create_branch("release", Some("origin/release"), false).unwrap();
+    assert_eq!(upstream("release").as_deref(), Some("origin/release"));
+
+    // Another name: no upstream, whether switched to or not, created plainly or overwritten.
+    repo.create_branch("other", Some("origin/release"), false).unwrap();
+    assert_eq!(upstream("other"), None);
+    repo.create_branch_with_overwrite("other", Some("origin/main"), false, true).unwrap();
+    assert_eq!(upstream("other"), None);
     repo.create_branch("my-release", Some("origin/release"), true).unwrap();
     let info = repo.branch_info().unwrap();
     assert_eq!(info.head.as_deref(), Some("my-release"));
-    assert_eq!(info.upstream.as_deref(), Some("origin/release"));
+    assert_eq!(info.upstream, None);
+
+    // The first push then goes to a branch of its own name and tracks it.
+    fx.write("a.txt", "mine\n");
+    let tip = fx.commit_all("mine");
+    let (cancel, out) = quiet();
+    repo.push(false, true, &cancel, &out).unwrap();
+    assert_eq!(git_in(&bare, &["rev-parse", "my-release"]), tip);
+    assert_ne!(git_in(&bare, &["rev-parse", "release"]), tip);
+    assert_eq!(fx.git(&["config", "branch.my-release.merge"]), "refs/heads/my-release");
+
+    // New worktree on a new branch from a remote branch: the same rule.
+    let wt = fx.tmp.path().join("wt");
+    repo.add_worktree(&wt, "origin/release", Some("wt-branch")).unwrap();
+    assert_eq!(upstream("wt-branch"), None);
 }
 
 #[test]

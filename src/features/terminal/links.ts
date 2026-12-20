@@ -6,9 +6,12 @@ export type TerminalLink =
 
 const URL_RE = /\b(?:https?|file):\/\/[^\s<>"'`]+/g;
 
-// `src/main.rs:10:5`, `./a/b.ts:3`, `/abs/x.py:12`, `foo.go(12,3)`, `Foo.kt:22`.
+// `src/main.rs:10:5`, `./a/b.ts:3`, `/abs/x.py:12`, `foo.go(12,3)`, `Foo.kt:22`,
+// and Windows paths: `src\main.rs:10:5`, `.\main.go:5:2`, `C:\p\Program.cs(10,5)`.
+// Names after a separator may hold any letters (`src/组件/App.tsx:12`, `C:\Users\José\a.js:3`). The first
+// name stays ASCII: CJK text runs into a path without a space (`在src/a.ts:3行`).
 const FILE_RE =
-  /((?:~|\.{1,2})?\/?(?:[\w.@+-]+\/)*[\w@+-][\w.@+-]*\.[A-Za-z][\w]{0,9})(?::(\d+)(?::(\d+))?|\((\d+)(?:[,:](\d+))?\))/g;
+  /((?:(?:(?:[A-Za-z]:|~|\.{1,2})?[\\/]|~?[\w.@+-]+[\\/])(?:[\p{L}\p{M}\w.@+-]+[\\/])*[\p{L}\p{M}\w@+-][\p{L}\p{M}\w.@+-]*|(?:~|\.{1,2})?[\w@+-][\w.@+-]*)\.[A-Za-z][\w]{0,9})(?::(\d+)(?::(\d+))?|\((\d+)(?:[,:](\d+))?\))/gu;
 
 /** Strips trailing punctuation that is almost never part of a URL (keeps balanced parens). */
 export function trimUrl(url: string): string {
@@ -33,11 +36,35 @@ export function trimUrl(url: string): string {
   }
 }
 
+/**
+ * A `file://` URL (compiler output such as Kotlin's `file:///src/A.kt:15:56`) as a file location:
+ * it opens in the editor, on the machine the terminal runs on, like a plain path.
+ */
+function fileUrlTarget(url: string): { path: string; line?: number; col?: number } | null {
+  const m = /^file:\/\/[^/]*(\/.*?)(?::(\d+)(?::(\d+))?)?$/i.exec(url);
+  if (!m) return null;
+  let path: string;
+  try {
+    path = decodeURIComponent(m[1]!);
+  } catch {
+    return null;
+  }
+  // `file:///C:/x` is the Windows path `C:/x`.
+  if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1);
+  return { path, line: m[2] ? Number(m[2]) : undefined, col: m[3] ? Number(m[3]) : undefined };
+}
+
 export function findTerminalLinks(text: string): TerminalLink[] {
   const links: TerminalLink[] = [];
   for (const m of text.matchAll(URL_RE)) {
     const url = trimUrl(m[0]);
-    links.push({ kind: "url", start: m.index, end: m.index + url.length, text: url, url });
+    const end = m.index + url.length;
+    const file = fileUrlTarget(url);
+    links.push(
+      file
+        ? { kind: "file", start: m.index, end, text: url, ...file }
+        : { kind: "url", start: m.index, end, text: url, url },
+    );
   }
   const overlaps = (s: number, e: number) => links.some((l) => s < l.end && e > l.start);
   for (const m of text.matchAll(FILE_RE)) {

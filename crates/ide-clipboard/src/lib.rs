@@ -60,11 +60,14 @@ fn names_text(paths: &[PathBuf], separator: &str) -> String {
 }
 
 /// `DROPFILES` for `paths`, in the wide form so names outside the ANSI code
-/// page survive. Empty paths are skipped.
+/// page survive. Empty paths are skipped. The entries are Windows paths, so
+/// `/` separators — the form paths cross the IPC boundary with — become `\`
+/// before they are written (#9538). The Windows `set_files` is the only
+/// production caller of `encode` in this crate.
 pub fn encode(paths: &[PathBuf]) -> Vec<u8> {
     let mut units: Vec<u16> = Vec::new();
     for path in paths {
-        let path = path.to_string_lossy();
+        let path = path.to_string_lossy().replace('/', "\\");
         if path.is_empty() {
             continue;
         }
@@ -151,6 +154,7 @@ mod imp {
         fn GetClipboardData(format: u32) -> Handle;
         fn SetClipboardData(format: u32, memory: Handle) -> Handle;
         fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
     }
 
     #[link(name = "kernel32")]
@@ -206,6 +210,35 @@ mod imp {
         };
         unsafe { CloseClipboard() };
         paths
+    }
+
+    /// `Preferred DropEffect`: a `DWORD` saying whether the files were copied or cut.
+    /// Explorer writes it with every file list, and paste targets that move files
+    /// between machines (Remote Desktop's clipboard redirection, #3863) read it.
+    fn drop_effect_format() -> u32 {
+        let name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
+        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+    }
+
+    /// `DROPEFFECT_COPY`.
+    const DROPEFFECT_COPY: u32 = 1;
+
+    /// An `HGLOBAL` holding a copy of `bytes`. Null when the allocation failed.
+    fn global_bytes(bytes: &[u8]) -> Handle {
+        unsafe {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if memory.is_null() {
+                return ptr::null_mut();
+            }
+            let data = GlobalLock(memory);
+            if data.is_null() {
+                GlobalFree(memory);
+                return ptr::null_mut();
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
+            GlobalUnlock(memory);
+            memory
+        }
     }
 
     /// An `HGLOBAL` holding `text` as UTF-16 with a terminating NUL, and its
@@ -266,6 +299,13 @@ mod imp {
             let taken = !SetClipboardData(CF_HDROP, memory).is_null();
             if !taken {
                 GlobalFree(memory);
+            }
+            let effect = drop_effect_format();
+            if effect != 0 {
+                let effect_memory = global_bytes(&DROPEFFECT_COPY.to_le_bytes());
+                if !effect_memory.is_null() && SetClipboardData(effect, effect_memory).is_null() {
+                    GlobalFree(effect_memory);
+                }
             }
             let (text_memory, _) = global_text(&text);
             if !text_memory.is_null() {
@@ -393,7 +433,7 @@ mod tests {
 
     #[test]
     fn a_written_list_reads_back_unchanged() {
-        let list = paths(&["C:/work/project/a.txt", "C:/work/project/sub"]);
+        let list = paths(&[r"C:\work\project\a.txt", r"C:\work\project\sub"]);
         assert_eq!(decode(&encode(&list)), list);
     }
 
@@ -410,8 +450,18 @@ mod tests {
 
     #[test]
     fn names_outside_the_ansi_code_page_survive() {
-        let list = paths(&["C:/工作/文档/测试.txt", "C:/a/"]);
+        let list = paths(&[r"C:\工作\文档\测试.txt", r"C:\a\"]);
         assert_eq!(decode(&encode(&list)), list);
+    }
+
+    /// `CF_HDROP` entries are Windows paths, so a strict paste target (Xftp and
+    /// other Win32 consumers) rejects the `/`-separated form paths cross the IPC
+    /// boundary with; Explorer never writes forward slashes either (#9538).
+    #[test]
+    fn written_windows_paths_use_backslashes() {
+        let expected = paths(&[r"C:\work\project\app.jar", r"D:\a\b", r"E:\plain\name.dll"]);
+        let written = paths(&["C:/work/project/app.jar", "D:/a/b", r"E:\plain\name.dll"]);
+        assert_eq!(decode(&encode(&written)), expected);
     }
 
     #[test]

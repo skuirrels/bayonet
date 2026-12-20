@@ -71,6 +71,7 @@ const ALL = env({
   "clang++": null,
   dart: null,
   elixir: null,
+  escript: null,
   "scala-cli": null,
   deno: "2.1.0",
   bun: "1.1.0",
@@ -245,6 +246,10 @@ describe("single-file producers (scratches)", () => {
     expect(run(scratch("a.swift"))).toMatchObject({ command: "/bin/swift", args: ["a.swift"] });
     expect(run(scratch("a.dart"))).toMatchObject({ command: "/bin/dart", args: ["run", "a.dart"] });
     expect(run(scratch("a.exs"))).toMatchObject({ command: "/bin/elixir", args: ["a.exs"] });
+    expect(run(scratch("tool.escript"))).toMatchObject({
+      command: "/bin/escript",
+      args: ["tool.escript"],
+    });
     expect(run(scratch("a.sc"))).toMatchObject({ command: "/bin/scala-cli", args: ["run", "a.sc"] });
     expect(run(scratch("a.kts"))).toMatchObject({ command: "/bin/kotlin", args: ["a.kts"] });
     expect(run(scratch("a.kts"), env({ kotlinc: null }))).toMatchObject({
@@ -461,6 +466,10 @@ describe("single-file producers (scratches)", () => {
       command: "/bin/java",
       args: ["Hi.java"],
     });
+    // A type declared before the top-level main is a member of the implicit class, not the launch class.
+    const compact = scratch("Hi.java", "enum Day { MONDAY }\n\nvoid main() {\n  IO.println(Day.MONDAY);\n}\n");
+    expect(run(compact)).toMatchObject({ command: "/bin/java", args: ["Hi.java"] });
+    expect(run({ ...compact, line: 2 })).toMatchObject({ command: "/bin/java", args: ["Hi.java"] });
   });
 
   it("Java: the gutter runs the main class it marks, nested ones and those of a JDK on Windows too", () => {
@@ -603,6 +612,35 @@ describe("single-file producers (scratches)", () => {
       expect(t.config).toMatchObject({ kind: "gradle", cwd: "backend" });
       expect(t.config!.args).toEqual(["test", "--tests", "demo.AppTest.works"]);
     });
+
+    it("a test-named class with a main runs its main; without one, its tests (IDEA semantics)", () => {
+      const maven = nested("maven", "");
+      // `Test.java` with a `main`: the file-level context runs the program.
+      const withMain =
+        "package demo;\npublic class Test {\n  public static void main(String[] a) {\n  }\n  @Test\n  void works() {\n  }\n}\n";
+      const main = produceFile(
+        { path: `${ROOT}/src/test/java/demo/Test.java`, root: ROOT, configs: maven, content: withMain },
+        ALL,
+      )!;
+      expect(main.config).toMatchObject({ kind: "application", name: "Test" });
+      expect(main.config!.args).toEqual(["-cp", "${testClasspath}", "demo.Test"]);
+      // The caret inside a `@Test` method still runs that test, main or not.
+      const onTest = produceContext(at("src/test/java/demo/Test.java", maven, withMain, 5), ALL)!;
+      expect(onTest.config).toMatchObject({ kind: "maven" });
+      expect(onTest.config!.args).toEqual([
+        "test",
+        "-Dtest=demo.Test#works",
+        "-Dsurefire.failIfNoSpecifiedTests=false",
+      ]);
+      // No `main`: the file-level context runs the class's tests.
+      const noMain = "package demo;\npublic class Test {\n  @Test\n  void works() {\n  }\n}\n";
+      const tests = produceFile(
+        { path: `${ROOT}/src/test/java/demo/Test.java`, root: ROOT, configs: maven, content: noMain },
+        ALL,
+      )!;
+      expect(tests.config).toMatchObject({ kind: "maven", isTest: true });
+      expect(tests.config!.args).toEqual(["test", "-Dtest=Test"]);
+    });
   });
 
   it("C / C++: compile with debug info into the compile directory", () => {
@@ -615,6 +653,17 @@ describe("single-file producers (scratches)", () => {
     expect(cpp.debug!.config.debugAdapter).toBe("lldb-dap");
     expect(c.debug!.config.debugAdapter).toBe("lldb-dap");
     expect(produceContext(scratch("lib.c", "int add(int a, int b);"), ALL)).toBeNull();
+  });
+
+  it("C / C++: pass the detected macOS SDK to clang so it finds the system headers", () => {
+    const sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+    const mac = env({ clang: null, "clang++": null, rustc: null }, { macosSysroot: sdk });
+    const c = produceContext(scratch("a.c", "int main(void) { return 0; }"), mac)!;
+    expect(c.config!.command).toContain(`clang -g -isysroot ${sdk} -o `);
+    const cpp = produceContext(scratch("a.cpp", "int main() {}"), mac)!;
+    expect(cpp.config!.command).toContain(`clang++ -g -std=c++17 -isysroot ${sdk} -o `);
+    // The SDK is only a C/C++ compiler flag; other compiled languages keep their own flags.
+    expect(produceContext(scratch("a.rs", "fn main() {}"), mac)!.config!.command).not.toContain("-isysroot");
   });
 
   it("compiled binaries of same-named files in different directories don't collide", () => {

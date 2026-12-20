@@ -166,10 +166,15 @@ impl ClientHandler {
                 // vtsls asks for the whole configuration as section `""`.
                 .map(|item| match item.get("section").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     // The server's own section: its block under `settings` (basedpyright asks
-                    // `basedpyright` and `basedpyright.analysis`), else the options themselves.
-                    Some(section) if section == self.server.name => {
-                        options.get("settings").and_then(|s| s.get(section)).unwrap_or(&options).clone()
-                    }
+                    // `basedpyright` and `basedpyright.analysis`), or the block of the same
+                    // name at the top (the wrapped form the editor saves:
+                    // `{"intelephense": {...}}`), else the options themselves (#7609).
+                    Some(section) if section == self.server.name => options
+                        .get("settings")
+                        .and_then(|s| s.get(section))
+                        .or_else(|| options.get(section))
+                        .unwrap_or(&options)
+                        .clone(),
                     // Servers that take settings under `initializationOptions.settings`
                     // (jdtls) ask for the same sections later.
                     Some(section) => [&options, options.get("settings").unwrap_or(&Value::Null)]
@@ -177,6 +182,14 @@ impl ClientHandler {
                         .find_map(|base| section.split('.').try_fold(base, |v, key| v.get(key)))
                         .cloned()
                         .unwrap_or(Value::Null),
+                    None if self.server.name == "eslint" => {
+                        let mut settings = options.clone();
+                        settings["workspaceFolder"] = json!({
+                            "uri": crate::uri::path_to_uri(&self.server.root),
+                            "name": self.server.root.file_name().map_or_else(|| "root".into(), |name| name.to_string_lossy().into_owned()),
+                        });
+                        settings
+                    }
                     None => options.clone(),
                 })
                 .collect(),
@@ -236,6 +249,10 @@ impl ClientHandler {
 }
 
 impl Handler for ClientHandler {
+    fn normalize_incoming(&self, message: &mut Value) {
+        crate::uri::encode_loose_file_uris(message);
+    }
+
     fn on_notification(&self, method: &str, params: Value) {
         let Some(mgr) = self.mgr.upgrade() else { return };
         match method {

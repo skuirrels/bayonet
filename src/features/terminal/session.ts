@@ -7,11 +7,13 @@ import { Terminal, type IDisposable, type ILink, type ILinkHandler } from "@xter
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import "@xterm/xterm/css/xterm.css";
+import "./xtermInput.css";
 import { Channel } from "@tauri-apps/api/core";
 import { call, commands, isTauri, type TerminalId } from "@/platform/ipc";
 import { editorService, notifications } from "@/workbench/contributions";
 import { fitScheduler, settledResize } from "./fit";
 import { installTerminalDrop } from "./drop";
+import { installDomRowCache } from "./domRowCache";
 import { installTerminalPaste, pasteTerminalClipboard } from "./paste";
 import { ImeCommitGate } from "./imeCommit";
 import { ownTerminalInput } from "./imeInput";
@@ -420,6 +422,7 @@ export class TerminalSession {
     // xterm's DOM renderer: the WebGL one rasterizes glyphs per background, so
     // selected text rendered at a visibly different weight than the rest.
     this.term.open(this.host);
+    installDomRowCache(this.term);
     this.opened = true;
     remeasureWhenFontsLoad(
       this.term,
@@ -439,6 +442,7 @@ export class TerminalSession {
   }
 
   private scheduleFit() {
+    this.ptyResize.cancel();
     this.fitter.schedule();
   }
 
@@ -487,7 +491,7 @@ export class TerminalSession {
 
   /** xterm's data event, with one IME commit's repeated emissions collapsed. */
   private fromTerminal(data: string) {
-    if (this.ime.accept()) this.input(data);
+    if (this.ime.accept(data)) this.input(data);
   }
 
   private doFit() {
@@ -567,6 +571,8 @@ export class TerminalSession {
       }
       this.ptyId = info.id;
       this.update({ status: "running", title: info.title || "Local" });
+      // Send the new size if it changed while the program was starting.
+      if (this.term.cols !== cols || this.term.rows !== rows) this.resizePty(this.term.cols, this.term.rows);
       this.flushPendingInput();
     } catch (e) {
       this.pendingInput = "";
@@ -627,7 +633,8 @@ export class TerminalSession {
     if (!data) return;
     const status = this.snapshot.status;
     if (status === "exited" || status === "error") {
-      if (data === "\r") this.restart();
+      // Shift+Enter sends Esc+Return.
+      if (data === "\r" || data === "\x1b\r") this.restart();
       return;
     }
     if (this.ptyId === null) {

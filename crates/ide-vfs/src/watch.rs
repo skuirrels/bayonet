@@ -6,8 +6,9 @@
 //! inotify watch would register every directory of `node_modules` and
 //! `target` and exhaust `max_user_watches`).
 //!
-//! When the OS watcher cannot start (inotify limits used up, a file system
-//! without change notifications), the same directories are polled instead.
+//! When the OS watcher cannot start or runs out of watches (inotify limits
+//! used up, a file system without change notifications), the same directories
+//! are polled instead.
 
 use crate::FsBatch;
 use crate::rules::{ExcludeMatcher, GitignoreStack};
@@ -117,6 +118,13 @@ impl Watcher {
         self.polling.as_deref()
     }
 
+    /// A watch failure past startup (the OS watch limit ran out mid-tree): the
+    /// whole tree is polled from then on, as directories past the limit would
+    /// never sync (issue #1915). `None` while every directory has a live watch.
+    pub fn unwatched_reason(&self) -> Option<String> {
+        self.inner.state.exhausted.lock().clone()
+    }
+
     /// Replaces the exclude globs (Settings › Project Structure / File Types
     /// changed): later events below newly excluded folders are dropped. In
     /// per-directory mode, folders no longer excluded are watched once they change.
@@ -163,23 +171,10 @@ impl Watcher {
             queue: Mutex::default(),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
+            exhausted: Mutex::new(None),
         });
-        let weak: Weak<DirState> = Arc::downgrade(&state);
-        let watcher = W::new(
-            move |event: notify::Result<notify::Event>| {
-                let Some(state) = weak.upgrade() else { return };
-                match event {
-                    Ok(event) if polled && is_dir_touch(&event) => {}
-                    Ok(event) => {
-                        state.queue.lock().push((event, Instant::now()));
-                        state.wake.notify_one();
-                    }
-                    Err(e) => tracing::warn!("file watcher: {e}"),
-                }
-            },
-            config,
-        )
-        .map_err(|e| watcher_error("cannot start file watcher", e))?;
+        let watcher = W::new(event_handler(Arc::downgrade(&state), polled), config)
+            .map_err(|e| watcher_error("cannot start file watcher", e))?;
         *state.watcher.lock() = Some(Box::new(watcher));
         let deferred = if mode == WatchMode::PerDirectory {
             state.watch_tree_bounded(root, SYNC_WATCH_BUDGET)
@@ -187,6 +182,11 @@ impl Watcher {
             state.add_watch(root);
             Vec::new()
         };
+        // A partly watched tree would never report changes in the rest of it:
+        // the caller polls instead. A poller has nothing to fall back to.
+        if !polled && let Some(reason) = state.exhausted.lock().clone() {
+            return Err(io_error(reason));
+        }
         if state.watched.lock().is_empty() {
             return Err(io_error(format!("cannot watch {}", root.display())));
         }
@@ -194,7 +194,7 @@ impl Watcher {
             let state = state.clone();
             std::thread::Builder::new()
                 .name("openidea-fs-watch".into())
-                .spawn(move || state.run(deferred, &*emit))
+                .spawn(move || state.run(deferred, polled, &*emit))
                 .map_err(|e| io_error(format!("cannot start file watcher: {e}")))?
         };
         Ok(Inner { state, thread: Some(thread) })
@@ -217,12 +217,33 @@ impl Drop for Inner {
     }
 }
 
+// Reads include our own ignore-rule loads and directory scans, so must never
+// schedule another reload or resync. Writes are reported as Modify events.
+fn is_change_event(event: &Event) -> bool {
+    !matches!(event.kind, EventKind::Access(_))
+}
+
 fn io_error(msg: String) -> IdeError {
     IdeError::new(ide_core::error::ErrorKind::Io, msg)
 }
 
-/// A directory's own mtime moving as entries come and go: polling sees it, the
-/// OS watchers report only the entries (also seen, through that directory's watch).
+fn event_handler(state: Weak<DirState>, polled: bool) -> impl FnMut(notify::Result<Event>) + Send + 'static {
+    move |event| {
+        let Some(state) = state.upgrade() else { return };
+        match event {
+            Ok(event) if !is_change_event(&event) => {}
+            Ok(event) if polled && is_dir_touch(&event) => {}
+            Ok(event) => {
+                state.queue.lock().push((event, Instant::now()));
+                state.wake.notify_one();
+            }
+            Err(e) => tracing::warn!("file watcher: {e}"),
+        }
+    }
+}
+
+/// A directory's own mtime moving as entries come and go. Polling also reports
+/// each changed entry through that directory's watch.
 fn is_dir_touch(event: &notify::Event) -> bool {
     matches!(event.kind, EventKind::Modify(_)) && event.paths.iter().all(|p| p.is_dir())
 }
@@ -234,8 +255,9 @@ const MAX_WATCHES_HINT: &str = "the inotify watch limit is exhausted (fs.inotify
 /// instance per watcher (`EMFILE`, os error 24) or one watch per directory
 /// (`ENOSPC`, mapped by notify to [`ErrorKind::MaxFilesWatch`]). A bare OS
 /// error sends users off to search engines otherwise (issue #788).
-fn watcher_error(what: &str, error: notify::Error) -> IdeError {
-    let hint = match error.kind {
+/// The fix hint when an OS watch limit is hit, or `None` for other errors.
+fn watch_limit_hint(error: &notify::Error) -> Option<&'static str> {
+    match error.kind {
         ErrorKind::MaxFilesWatch => Some(MAX_WATCHES_HINT),
         ErrorKind::Io(ref e) if cfg!(target_os = "linux") && e.raw_os_error() == Some(24) => Some(
             "the inotify instance limit is exhausted (fs.inotify.max_user_instances); raise it, e.g. \
@@ -243,8 +265,11 @@ fn watcher_error(what: &str, error: notify::Error) -> IdeError {
         ),
         ErrorKind::Io(ref e) if cfg!(target_os = "linux") && e.raw_os_error() == Some(28) => Some(MAX_WATCHES_HINT),
         _ => None,
-    };
-    match hint {
+    }
+}
+
+fn watcher_error(what: &str, error: notify::Error) -> IdeError {
+    match watch_limit_hint(&error) {
         Some(hint) => io_error(format!("{what}: {error}; {hint}")),
         None => io_error(format!("{what}: {error}")),
     }
@@ -259,6 +284,10 @@ struct DirState {
     queue: Mutex<Vec<(notify::Event, Instant)>>,
     wake: Condvar,
     stop: AtomicBool,
+    /// Set when a `watch()` call reports the OS watch limit (inotify
+    /// `ENOSPC`/`EMFILE`): later directories are never seen, so the tree is
+    /// polled instead — surfaced via [`Watcher::unwatched_reason`].
+    exhausted: Mutex<Option<String>>,
 }
 
 impl DirState {
@@ -267,10 +296,12 @@ impl DirState {
     }
 
     /// Debounce loop: finishes any deferred startup watches, then waits for a
-    /// quiet period and processes each batch.
-    fn run(&self, deferred: Vec<(PathBuf, bool)>, emit: impl Fn(&FsBatch)) {
+    /// quiet period and processes each batch. `polled` is whether the watcher
+    /// already polls.
+    fn run(self: &Arc<Self>, deferred: Vec<(PathBuf, bool)>, mut polled: bool, emit: impl Fn(&FsBatch)) {
         if !deferred.is_empty() {
             self.watch_stack(deferred, false, &mut Vec::new(), None);
+            polled = polled || self.poll_if_exhausted(|| ());
         }
         loop {
             let events = {
@@ -302,6 +333,9 @@ impl DirState {
             let (mut batch, rule_dirs) = self.filter.batch_detailed(&events);
             if self.mode == WatchMode::PerDirectory {
                 self.update_watches(&mut batch, &rule_dirs);
+                // Again once polling: a refused directory was not read, and
+                // the poller won't report what is already in it.
+                polled = polled || self.poll_if_exhausted(|| self.update_watches(&mut batch, &rule_dirs));
             }
             if !batch.is_empty() && !self.stopped() {
                 emit(&batch);
@@ -362,10 +396,49 @@ impl DirState {
                 true
             }
             Err(e) => {
-                tracing::debug!("cannot watch {}: {e}", dir.display());
+                if let Some(hint) = watch_limit_hint(&e) {
+                    tracing::warn!("cannot watch {}: {e}", dir.display());
+                    // Recorded, not delivered: the watch may fail after start,
+                    // on the debounce thread — the UI picks it up via
+                    // `unwatched_reason()`.
+                    *self.exhausted.lock() = Some(format!("cannot watch {}: {e}; {hint}", dir.display()));
+                } else {
+                    tracing::debug!("cannot watch {}: {e}", dir.display());
+                }
                 false
             }
         }
+    }
+
+    /// Once the OS refused a watch for its limit, the directories left without
+    /// one would never report changes: polls the whole tree instead, running
+    /// `rewatch` before the rest of the tree. Returns whether the limit was
+    /// hit, so the caller stops asking.
+    fn poll_if_exhausted(self: &Arc<Self>, rewatch: impl FnOnce()) -> bool {
+        let Some(reason) = self.exhausted.lock().clone() else { return false };
+        let config = notify::Config::default().with_poll_interval(POLL_INTERVAL);
+        let poller = match PollWatcher::new(event_handler(Arc::downgrade(self), true), config) {
+            Ok(poller) => poller,
+            Err(e) => {
+                tracing::warn!("{reason}; cannot poll for changes instead: {e}");
+                return true;
+            }
+        };
+        // The OS watcher keeps reporting until the poller has seen the whole
+        // tree: a change in between would be neither reported nor polled.
+        let _os_watcher = {
+            let mut watcher = self.watcher.lock();
+            // `None` once the watcher is being dropped.
+            if watcher.is_none() {
+                return true;
+            }
+            self.watched.lock().clear();
+            watcher.replace(Box::new(poller))
+        };
+        tracing::warn!("{reason}; polling {} for changes instead", self.filter.root.display());
+        rewatch();
+        self.watch_tree(&self.filter.root, false, &mut Vec::new());
+        true
     }
 
     fn remove_watch(&self, dir: &Path) {
@@ -580,6 +653,9 @@ impl EventFilter {
             Err(_) => None,
         };
         let change = match rel.and_then(Self::git_internal) {
+            // Windows also reports a directory modification when Git creates or removes a lock.
+            // The entries carry the actual changes, including edits to a linked worktree's gitfile.
+            Some(true) if change == Change::Modified && path.is_dir() => return,
             Some(true) => Change::Vcs,
             Some(false) => return,
             None if crate::encoding::is_atomic_temp(path) => return,
@@ -597,8 +673,9 @@ impl EventFilter {
     /// The coalesced, filtered batch plus the directories whose ignore rules
     /// changed (their cached matchers have been rebuilt already).
     pub fn batch_detailed(&self, events: &[Event]) -> (FsBatch, Vec<PathBuf>) {
+        let events = events.iter().filter(|event| is_change_event(event));
         let mut changes: BTreeMap<PathBuf, Change> = BTreeMap::new();
-        for ev in events {
+        for ev in events.clone() {
             let paths = &ev.paths;
             match ev.kind {
                 EventKind::Access(_) => {}
@@ -636,7 +713,7 @@ impl EventFilter {
                 rule_dirs.insert(dir.to_path_buf());
             }
         }
-        if events.iter().flat_map(|e| &e.paths).any(|p| p.ends_with(".git/info/exclude")) {
+        if events.flat_map(|e| &e.paths).any(|p| p.ends_with(".git/info/exclude")) {
             self.gitignore.reload_repo_level();
             rule_dirs.insert(self.root.clone());
         }
@@ -723,7 +800,7 @@ fn inside_package(rel: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{CreateKind, DataChange, MetadataKind, RemoveKind};
+    use notify::event::{AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, RemoveKind};
 
     fn ev(kind: EventKind, paths: Vec<PathBuf>) -> Event {
         Event { kind, paths, attrs: Default::default() }
@@ -1020,6 +1097,43 @@ mod tests {
     }
 
     #[test]
+    fn git_metadata_directory_touches_do_not_refresh_vcs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let filter = EventFilter::new(root.clone(), &[]);
+        let modify = EventKind::Modify(ModifyKind::Any);
+        for (dir, lock) in
+            [(".git", "index.lock"), (".git/refs/heads", "main.lock"), (".git/worktrees/wt", "index.lock")]
+        {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let lock = dir.join(lock);
+            let batch = filter.batch(&[
+                ev(EventKind::Create(CreateKind::File), vec![lock.clone()]),
+                ev(EventKind::Remove(RemoveKind::File), vec![lock]),
+                ev(modify, vec![dir.clone()]),
+            ]);
+            assert!(batch.is_empty(), "{}: {batch:?}", dir.display());
+            for kind in [EventKind::Create(CreateKind::Folder), EventKind::Remove(RemoveKind::Folder)] {
+                let batch = filter.batch(&[ev(kind, vec![dir.clone()])]);
+                assert_eq!(batch.vcs, vec![dir.clone()]);
+            }
+        }
+
+        let gitfile = root.join("wt/.git");
+        std::fs::create_dir_all(root.join("wt")).unwrap();
+        std::fs::write(&gitfile, "gitdir: ../.git/worktrees/wt\n").unwrap();
+        let index = root.join(".git/index");
+        let head = root.join(".git/refs/heads/main");
+        std::fs::write(&index, b"index data").unwrap();
+        std::fs::write(&head, b"commit id").unwrap();
+        for path in [gitfile, index, head] {
+            let batch = filter.batch(&[ev(modify, vec![path.clone()])]);
+            assert_eq!(batch.vcs, vec![path]);
+        }
+    }
+
+    #[test]
     fn nested_gitignore_and_rule_changes_in_one_batch() {
         let tmp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(tmp.path()).unwrap();
@@ -1055,6 +1169,54 @@ mod tests {
         assert!(batch.modified.is_empty() && batch.vcs.is_empty(), "{batch:?}");
         assert_eq!(batch.ignored, vec![root.join("b.tmp")]);
         assert_eq!(rules, vec![root.clone()]);
+    }
+
+    #[test]
+    fn access_events_do_not_reload_rules_or_report_changes() {
+        for access in [
+            AccessKind::Any,
+            AccessKind::Read,
+            AccessKind::Open(AccessMode::Read),
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Close(AccessMode::Write),
+            AccessKind::Other,
+        ] {
+            for rel in [".git/info/exclude", ".gitignore", ".ignore", ".git/HEAD", "a.txt"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = dunce::canonicalize(tmp.path()).unwrap();
+                std::fs::create_dir_all(root.join(".git/info")).unwrap();
+                std::fs::create_dir(root.join("generated")).unwrap();
+                let path = root.join(rel);
+                std::fs::write(&path, "").unwrap();
+                let filter = EventFilter::new(root.clone(), &[]);
+                assert!(filter.should_watch_dir(&root.join("generated")));
+                std::fs::write(&path, "generated/\n").unwrap();
+
+                let (batch, rules) = filter.batch_detailed(&[ev(EventKind::Access(access), vec![path.clone()])]);
+                assert!(batch.is_empty(), "{access:?} on {rel}: {batch:?}");
+                assert!(rules.is_empty(), "{access:?} on {rel}: {rules:?}");
+                assert!(filter.should_watch_dir(&root.join("generated")), "{access:?} on {rel} reloaded rules");
+
+                let (batch, rules) = filter.batch_detailed(&[ev(
+                    EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                    vec![path.clone()],
+                )]);
+                match rel {
+                    ".git/info/exclude" | ".gitignore" | ".ignore" => {
+                        assert_eq!(rules, vec![root.clone()], "{rel}");
+                        assert!(!filter.should_watch_dir(&root.join("generated")), "{rel} did not reload rules");
+                    }
+                    ".git/HEAD" => {
+                        assert_eq!(batch.vcs, vec![path]);
+                        assert!(rules.is_empty());
+                    }
+                    _ => {
+                        assert_eq!(batch.modified, vec![path]);
+                        assert!(rules.is_empty());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1143,7 +1305,8 @@ mod tests {
         std::fs::write(root.join("src/a/after.rs"), "x").unwrap();
         assert!(wait_for(&batches, |b| all_paths(b).contains(&root.join("src/a/after.rs"))));
         let paths = all_paths(&batches.lock());
-        assert!(!paths.iter().any(|p| p.starts_with(root.join("node_modules"))), "{paths:?}");
+        let excluded = root.join("node_modules");
+        assert!(!paths.iter().any(|p| p != &excluded && p.starts_with(&excluded)), "{paths:?}");
         assert!(!paths.contains(&root.join("lib/out/o.txt")));
 
         // Un-ignoring lib/out registers a watch on it.
@@ -1295,6 +1458,124 @@ mod tests {
         assert!(!all_paths(&batches.lock()).contains(&root.join("sub/deep.txt")));
     }
 
+    /// inotify that accepts `ALLOWED` watches and then runs out (`ENOSPC`, which
+    /// notify reports as `MaxFilesWatch`), and can't read directories named
+    /// `locked`. It reports no events, so only polling sees changes.
+    #[derive(Default)]
+    struct LimitedWatcher<const ALLOWED: usize> {
+        watched: usize,
+    }
+
+    impl<const ALLOWED: usize> notify::Watcher for LimitedWatcher<ALLOWED> {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+
+        fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+            if path.ends_with("locked") {
+                return Err(notify::Error::io(std::io::ErrorKind::PermissionDenied.into()).add_path(path.into()));
+            }
+            if self.watched == ALLOWED {
+                return Err(notify::Error::new(ErrorKind::MaxFilesWatch).add_path(path.into()));
+            }
+            self.watched += 1;
+            Ok(())
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn kind() -> WatcherKind {
+            WatcherKind::Inotify
+        }
+    }
+
+    fn start_limited<const ALLOWED: usize>(root: &Path, batches: Arc<Mutex<Vec<FsBatch>>>) -> IdeResult<Inner> {
+        let emit: Emit = Arc::new(move |b: &FsBatch| batches.lock().push(b.clone()));
+        let filter = EventFilter::new(root.to_path_buf(), &[]);
+        Watcher::start_queued::<LimitedWatcher<ALLOWED>>(
+            root,
+            filter,
+            emit,
+            WatchMode::PerDirectory,
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn a_watch_refused_for_the_limit_fails_the_start_with_a_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        for d in ["a/b", "c"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        // On the last of its 4 directories, and on the root: either way part
+        // of the tree would go unwatched, so the caller polls it instead.
+        for result in [start_limited::<3>(&root, Arc::default()), start_limited::<0>(&root, Arc::default())] {
+            let Err(e) = result else { panic!("started with part of the tree unwatched") };
+            assert!(e.message.starts_with("cannot watch "), "{}", e.message);
+            assert!(e.message.contains("fs.inotify.max_user_watches"), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn other_watch_errors_skip_only_that_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        for d in ["a/locked/x", "c"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let inner = start_limited::<{ usize::MAX }>(&root, Arc::default()).unwrap();
+        // root, a, c
+        assert_eq!(inner.state.watched.lock().len(), 3);
+    }
+
+    #[test]
+    fn a_watch_refused_for_the_limit_after_start_polls_the_whole_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let dirs = SYNC_WATCH_BUDGET + 40;
+        for i in 0..dirs {
+            std::fs::create_dir_all(root.join(format!("d{i:03}"))).unwrap();
+        }
+        let batches: Arc<Mutex<Vec<FsBatch>>> = Arc::default();
+        // Runs out while the rest of the tree is watched in the background.
+        let inner = start_limited::<{ SYNC_WATCH_BUDGET + 10 }>(&root, batches.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while inner.state.watched.lock().len() < dirs + 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(inner.state.watched.lock().len(), dirs + 1);
+        for i in [0, dirs - 1] {
+            let file = root.join(format!("d{i:03}/f.rs"));
+            std::fs::write(&file, "x").unwrap();
+            assert!(wait_for(&batches, |b| all_paths(b).contains(&file)), "{file:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_directory_refused_for_the_limit_still_reports_its_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        for d in ["a", "c"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let batches: Arc<Mutex<Vec<FsBatch>>> = Arc::default();
+        // root, a, c: started with the last watch the OS had.
+        let inner = start_limited::<3>(&root, batches.clone()).unwrap();
+        let file = root.join("new/inner/g.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let created = Event::new(EventKind::Create(notify::event::CreateKind::Folder)).add_path(root.join("new"));
+        inner.state.queue.lock().push((created, Instant::now()));
+        inner.state.wake.notify_all();
+        // Written before polling took over, so the poller never reports it.
+        assert!(wait_for(&batches, |b| all_paths(b).contains(&file)), "{:?}", batches.lock());
+        // root, a, c, new, new/inner
+        assert_eq!(inner.state.watched.lock().len(), 5);
+    }
+
     /// The fallback used when the OS watcher cannot start.
     fn polling_watcher(root: &Path, excludes: Vec<String>, batches: Arc<Mutex<Vec<FsBatch>>>) -> Watcher {
         let filter = EventFilter::new(root.to_path_buf(), &excludes);
@@ -1361,5 +1642,41 @@ mod tests {
         assert!(watcher_error("cannot watch /proj", max_files).message.contains("max_user_watches"));
         let other = notify::Error::io(std::io::Error::from_raw_os_error(13));
         assert!(!watcher_error("cannot start file watcher", other).message.contains("inotify"));
+    }
+
+    /// #1915: a watch refused mid-tree must not stay silent — the limit is
+    /// reported through `unwatched_reason` so the UI can warn like the
+    /// polling fallback does.
+    #[test]
+    fn unwatched_reason_reports_the_watch_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        // Past startup: a limit hit while the project opens fails the start instead.
+        for i in 0..SYNC_WATCH_BUDGET + 4 {
+            std::fs::create_dir_all(root.join(format!("d{i:03}"))).unwrap();
+        }
+        let filter = EventFilter::new(root.clone(), &[]);
+        let (excludes, rules) = (filter.excludes.clone(), filter.gitignore.clone());
+        let (tx, _rx) = std::sync::mpsc::channel::<FsBatch>();
+        let emit: Emit = Arc::new(move |b| {
+            let _ = tx.send(b.clone());
+        });
+        let inner = Watcher::start_queued::<LimitedWatcher<{ SYNC_WATCH_BUDGET + 2 }>>(
+            &root,
+            filter,
+            emit,
+            WatchMode::PerDirectory,
+            notify::Config::default(),
+        )
+        .unwrap();
+        let watcher = Watcher { inner, excludes, rules, polling: None };
+        assert!(watcher.polling().is_none(), "the OS watcher did start");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while watcher.unwatched_reason().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let reason = watcher.unwatched_reason().expect("watch limit must be reported");
+        assert!(reason.contains("max_user_watches"), "{reason}");
+        assert!(reason.contains("cannot watch"), "{reason}");
     }
 }

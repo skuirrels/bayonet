@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { snippet } from "@codemirror/autocomplete";
 import { languages } from "@codemirror/language-data";
@@ -61,6 +61,42 @@ describe("expressions", () => {
     const d = new Date(2026, 0, 5, 9, 7, 3);
     expect(formatDate(d)).toBe("2026-01-05");
     expect(formatDate(d, "dd.MM.yy HH:mm:ss")).toBe("05.01.26 09:07:03");
+  });
+
+  it("formats every SimpleDateFormat field a date() or time() pattern names", () => {
+    const morning = new Date(2026, 0, 5, 9, 7, 3, 42);
+    const afternoon = new Date(2026, 0, 4, 21, 5, 9, 500);
+    const midnight = new Date(2026, 0, 5, 0, 30);
+    expect(formatDate(morning, "yyyy-MM-dd HH:mm:ss.SSS")).toBe("2026-01-05 09:07:03.042");
+    expect(formatDate(morning, "h:mm a")).toBe("9:07 AM");
+    expect(formatDate(afternoon, "hh:mm:ss a")).toBe("09:05:09 PM");
+    expect(formatDate(midnight, "h:m a, k:mm, K:mm")).toBe("12:30 AM, 24:30, 0:30");
+    expect(formatDate(morning, "H:m:s.S")).toBe("9:7:3.42");
+    expect(formatDate(morning, "E EEEE u, MMM MMMM M, y yyyyy")).toBe("Mon Monday 1, Jan January 1, 2026 02026");
+    expect(formatDate(afternoon, "EEE u")).toBe("Sun 7");
+    expect(formatDate(morning, "G D DDD LLL")).toBe("AD 5 005 Jan");
+    expect(formatDate(new Date(2024, 11, 31), "D")).toBe("366");
+  });
+
+  it("reads quotes like SimpleDateFormat and keeps letters without a field", () => {
+    const d = new Date(2026, 0, 5, 9, 7);
+    expect(formatDate(d, "h 'o''clock' a")).toBe("9 o'clock AM");
+    expect(formatDate(d, "HH''mm")).toBe("09'07");
+    expect(formatDate(d, "'yyyy' yyyy")).toBe("yyyy 2026");
+    expect(formatDate(d, "dd 'of MMMM")).toBe("05 of MMMM");
+    expect(formatDate(d, "w W F Y z")).toBe("w W F Y z");
+  });
+
+  it("formats time zone offsets", () => {
+    const d = new Date(2026, 0, 5, 9, 7);
+    const zone = vi.spyOn(d, "getTimezoneOffset");
+    zone.mockReturnValue(-330);
+    expect(formatDate(d, "Z X XX XXX")).toBe("+0530 +05 +0530 +05:30");
+    zone.mockReturnValue(480);
+    expect(formatDate(d, "yyyy-MM-dd'T'HH:mmZ")).toBe("2026-01-05T09:07-0800");
+    expect(formatDate(d, "XXX")).toBe("-08:00");
+    zone.mockReturnValue(0);
+    expect(formatDate(d, "Z XXX")).toBe("+0000 Z");
   });
 });
 
@@ -156,6 +192,44 @@ describe("expansion", () => {
     for (const a of ["todo", "fixme"]) expect(has("go", a)).toBe(true);
     for (const a of ["fore", "forek", "pubf", "prisf", "thr", "eco", "rqro"]) expect(has("php", a)).toBe(true);
     expect(has("java", "fore")).toBe(false);
+  });
+
+  it("offers React component templates only in JSX / TSX, named after the file", () => {
+    const abbrevs = ["rfc", "rfce", "rafce", "rcc"];
+    const pick = (lang: string) =>
+      applicableTemplates(BUILTIN_TEMPLATES, lang).filter((t) => abbrevs.includes(t.abbrev));
+    for (const lang of ["javascript", "typescript"]) expect(pick(lang)).toEqual([]);
+    for (const lang of ["javascriptreact", "typescriptreact"]) expect(pick(lang).map((t) => t.abbrev)).toEqual(abbrevs);
+    // Listed in Settings with the useState / useEffect templates.
+    expect(new Set(pick("typescriptreact").map((t) => t.group))).toEqual(new Set(["JavaScript / TypeScript"]));
+
+    const fns = { fileNameWithoutExtension: () => "user-card" };
+    const expand = (lang: string, abbrev: string) => {
+      const t = pick(lang).find((x) => x.abbrev === abbrev)!;
+      const r = apply("", expandTemplate(t, { fns }).snippet, 0);
+      const [[from, to]] = r.sel as [[number, number]];
+      return `${r.text.slice(0, from)}|${r.text.slice(to)}`;
+    };
+    expect(expand("javascriptreact", "rfc")).toBe(
+      "export default function UserCard() {\n  return (\n    <div>\n      |\n    </div>\n  );\n}",
+    );
+    expect(expand("typescriptreact", "rafce")).toBe(
+      "type Props = {};\n\nconst UserCard = ({}: Props) => {\n  return (\n    <div>\n      |\n    </div>\n  );\n};\n\nexport default UserCard;",
+    );
+    expect(expand("typescriptreact", "rfce")).toContain("function UserCard({}: Props) {");
+    expect(expand("javascriptreact", "rcc")).toBe(
+      'import React from "react";\n\nexport default class UserCard extends React.Component {\n  render() {\n    return (\n      <div>\n        |\n      </div>\n    );\n  }\n}',
+    );
+    expect(expand("typescriptreact", "rcc")).toContain("class UserCard extends React.Component<Props> {");
+
+    const nameFrom = (file: string) =>
+      evaluateExpression("componentName(fileNameWithoutExtension())", { fileNameWithoutExtension: () => file });
+    expect(nameFrom("APIClient")).toBe("APIClient");
+    expect(nameFrom("UIButton")).toBe("UIButton");
+    expect(nameFrom("user_card")).toBe("UserCard");
+    expect(nameFrom("404")).toBe("Component404");
+    expect(nameFrom("2fa-form")).toBe("Component2faForm");
+    expect(nameFrom("")).toBe("");
   });
 
   it("writes PHP variables with their $", () => {

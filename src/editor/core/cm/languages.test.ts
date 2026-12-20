@@ -151,4 +151,82 @@ describe("language modes", () => {
       expect(derefs, mode).toEqual(["?.", ".", "?."]);
     }
   });
+
+  it("colours `this` and `super` as keywords in Java, JavaScript, TypeScript and C++", async () => {
+    const highlighter = tagHighlighter([
+      { tag: t.keyword, class: "keyword" },
+      { tag: t.self, class: "self" },
+      { tag: t.atom, class: "atom" },
+    ]);
+    for (const [mode, path, doc, expected] of [
+      ["Java", "/p/A.java", "class A extends B { A() { super(); this.a = 1; } }", ["super", "this"]],
+      ["JavaScript", "/p/a.js", "class A extends B { m() { super.m(); this.a = 1; } }", ["super", "this"]],
+      ["TypeScript", "/p/a.ts", "class A extends B { m() { super.m(); this.a = 1; } }", ["super", "this"]],
+      ["C++", "/p/a.cpp", "void A::m() { this->a = 1; }", ["this"]],
+    ] as const) {
+      const support = await loadSupport(findLanguageDescription(mode, path)!);
+      const found: Array<[string, string]> = [];
+      highlightTree(support!.language.parser.parse(doc), highlighter, (from, to, style) =>
+        found.push([doc.slice(from, to), style]),
+      );
+      const words = new Set<string>(expected);
+      expect(
+        found.filter(([text]) => words.has(text)),
+        mode,
+      ).toEqual(expected.map((word) => [word, "keyword"]));
+    }
+  });
+
+  it("leaves Java statement labels uncoloured, unlike JavaScript's", async () => {
+    const highlighter = tagHighlighter([
+      { tag: t.labelName, class: "label" },
+      { tag: t.variableName, class: "variable" },
+    ]);
+    const labels = async (mode: string, path: string, doc: string) => {
+      const support = await loadSupport(findLanguageDescription(mode, path)!);
+      const found: string[] = [];
+      highlightTree(support!.language.parser.parse(doc), highlighter, (from, to, style) =>
+        found.push(`${doc.slice(from, to)}:${style}`),
+      );
+      return found.filter((s) => s.startsWith("outer"));
+    };
+    expect(await labels("Java", "/p/A.java", "class A { void f() { outer: for (;;) { break outer; } } }")).toEqual([
+      "outer:variable",
+      "outer:variable",
+    ]);
+    expect(await labels("JavaScript", "/p/a.js", "outer: for (;;) { break outer; }")).toEqual([
+      "outer:label",
+      "outer:label",
+    ]);
+  });
+
+  it("colours Java primitive types as keywords", async () => {
+    const highlighter = tagHighlighter([
+      { tag: t.keyword, class: "keyword" },
+      { tag: t.standard(t.typeName), class: "builtin-type" },
+    ]);
+    const primitives = ["int", "long", "double", "float", "boolean", "char", "byte", "short"];
+    const doc = `class A { ${primitives.map((p, i) => `${p} f${i};`).join(" ")} void m() { int[] a = new int[1]; } }`;
+    const support = await loadSupport(findLanguageDescription("Java", "/p/A.java")!);
+    const styles = new Map<string, Set<string>>();
+    highlightTree(support!.language.parser.parse(doc), highlighter, (from, to, style) => {
+      const text = doc.slice(from, to);
+      styles.set(text, (styles.get(text) ?? new Set()).add(style));
+    });
+    for (const word of [...primitives, "void"]) expect([...(styles.get(word) ?? [])], word).toEqual(["keyword"]);
+  });
+
+  it("recognizes go.mod and go.work files by mode and filename", async () => {
+    for (const [mode, path] of [
+      ["GoMod", "/project/go.mod"],
+      [null, "/project/go.mod"],
+      ["GoMod", "/project/go.work"],
+      [null, "/project/go.work"],
+    ] as const) {
+      const desc = findLanguageDescription(mode, path);
+      expect(desc?.name).toBe("GoMod");
+      const support = await loadSupport(desc!);
+      expect(support?.language).toBeTruthy();
+    }
+  });
 });

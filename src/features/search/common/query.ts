@@ -15,21 +15,14 @@ export interface ParsedQuery {
 
 const LOCATION = /^(.*?)(?::(\d+)(?::(\d+))?|\((\d+)(?:[,:](\d+))?\)):?$/;
 
-export function parseLocationQuery(raw: string, root?: string | null): ParsedQuery {
-  let text = raw.trim();
-  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
-    text = text.slice(1, -1).trim();
-  }
-  if (/^file:\/\//i.test(text)) {
-    text = text.replace(/^file:\/\//i, "");
-    try {
-      text = decodeURI(text);
-    } catch {
-      /* keep as is */
-    }
-  }
-  if (/^[a-zA-Z]:\\/.test(text) || (text.includes("\\") && !text.includes("/"))) text = text.replace(/\\/g, "/");
+function unquote(text: string): string {
+  return (text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))
+    ? text.slice(1, -1).trim()
+    : text;
+}
 
+export function parseLocationQuery(raw: string, root?: string | null): ParsedQuery {
+  let text = unquote(raw.trim());
   let line: number | null = null;
   let col: number | null = null;
   const m = LOCATION.exec(text);
@@ -37,11 +30,24 @@ export function parseLocationQuery(raw: string, root?: string | null): ParsedQue
     const l = Number(m[2] ?? m[4]);
     const c = m[3] ?? m[5];
     if (l > 0) {
-      text = m[1];
+      text = unquote(m[1]);
       line = l - 1;
       col = c !== undefined && Number(c) > 0 ? Number(c) - 1 : null;
     }
   }
+
+  if (/^file:\/\//i.test(text)) {
+    text = text.replace(/^file:\/\//i, "");
+    try {
+      // Component decoding: `%23` in a file name is a `#`, not a fragment.
+      text = decodeURIComponent(text);
+    } catch {
+      /* keep as is */
+    }
+    // `file:///C:/x` names `C:/x` on Windows.
+    if (/^\/[a-zA-Z]:\//.test(text)) text = text.slice(1);
+  }
+  if (/^[a-zA-Z]:\\/.test(text) || (text.includes("\\") && !text.includes("/"))) text = text.replace(/\\/g, "/");
 
   if (root) {
     const r = root.replace(/\/+$/, "");

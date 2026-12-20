@@ -118,12 +118,16 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
     return () => onExpandedChange?.(false);
   }, [merged, expanded, onExpandedChange]);
 
-  // The invisible copy keeps the natural flex basis even while the slot shrinks.
-  // Measuring the allocated slot includes all neighbouring toolbar/caption controls.
+  // The invisible copy gives the full menu width; the visible presentation sizes the slot.
+  // Free space in the bar (its flex spacers) plus the slot is what the menu may take, so the
+  // collapsed slot shrinks to the hamburger instead of holding a blank gap.
   useLayoutEffect(() => {
     if (!merged || !slot.current || !measure.current) return;
     const update = () => {
-      const next = menus.length > 0 && slot.current!.clientWidth >= measure.current!.scrollWidth;
+      const free = [
+        ...(slot.current!.parentElement?.querySelectorAll<HTMLElement>("[data-toolbar-spacer]") ?? []),
+      ].reduce((w, el) => w + el.clientWidth, 0);
+      const next = menus.length > 0 && slot.current!.clientWidth + free >= measure.current!.scrollWidth;
       setFits(next);
       // Each presentation's menu closes with it, and must not reopen when it returns.
       if (next) setExpanded(false);
@@ -132,6 +136,7 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
     const observer = new ResizeObserver(update);
     observer.observe(slot.current);
     observer.observe(measure.current);
+    if (slot.current.parentElement) observer.observe(slot.current.parentElement);
     update();
     return () => observer.disconnect();
   }, [merged, menus]);
@@ -161,8 +166,12 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
       else close();
     });
   };
-  useEffect(() =>
-    onLoneAlt(window, () => {
+  // IDEA `ide.windows.main.menu.focus.on.alt`: when off, a lone Alt press does
+  // nothing instead of opening or focusing the menu.
+  const altMenu = useProject((s) => s.settings?.appearance?.mainMenuAlt !== false);
+  useEffect(() => {
+    if (!altMenu) return;
+    return onLoneAlt(window, () => {
       if (open !== null || expanded) {
         close();
         if (persistent) focusTitle(focused);
@@ -173,8 +182,8 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
           focusTitle(0);
         }
       } else void expand();
-    }),
-  );
+    });
+  });
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
       if (!menus.length) return;
@@ -205,7 +214,7 @@ function MainMenuBar({ merged, onExpandedChange }: MainMenuProps & { merged: boo
         else void expand();
       }}
     >
-      <Icon name="main-menu" size={16} />
+      <Icon name="main-menu" size={20} />
     </button>
   );
   const titles = (

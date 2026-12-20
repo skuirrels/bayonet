@@ -3,6 +3,7 @@
 use ide_core::event::NotifyLevel;
 use ide_core::output_encoding::decode_tool_output;
 use ide_core::{CancellationToken, Diagnostic, IdeEvent, Pos, Range, Severity, SharedSink};
+use ide_text::AppliedChange;
 use ide_workspace::SettingsStore;
 use ide_workspace::documents::DocumentObserver;
 use parking_lot::Mutex;
@@ -51,6 +52,8 @@ pub(crate) struct Phpstan {
     changed: Notify,
     /// Files with PHPStan diagnostics, the only ones a clean result or a removal clears.
     shown: Mutex<HashSet<PathBuf>>,
+    /// Files edited since their last save: a check of the saved text has no ranges for them.
+    edited: Mutex<HashSet<PathBuf>>,
 }
 
 impl Phpstan {
@@ -71,6 +74,7 @@ impl Phpstan {
             queue: Mutex::new(Queue::default()),
             changed: Notify::new(),
             shown: Mutex::new(HashSet::new()),
+            edited: Mutex::new(HashSet::new()),
         })
     }
 
@@ -96,6 +100,12 @@ impl Phpstan {
         if self.lifetime.is_cancelled() || files.peek().is_none() {
             return;
         }
+        let files: Vec<PathBuf> = files.collect();
+        let mut edited = self.edited.lock();
+        for path in &files {
+            edited.remove(path);
+        }
+        drop(edited);
         self.queue.lock().push(files);
         self.changed.notify_one();
     }
@@ -205,6 +215,10 @@ impl Phpstan {
                             .await
                             .unwrap_or_default();
                         for (path, items) in results {
+                            // Edited while the saved text was checked: its lines moved since.
+                            if self.edited.lock().contains(&path) {
+                                continue;
+                            }
                             // Severe errors (a syntax error) stop the analysis of the other files.
                             if report.complete || !items.is_empty() {
                                 self.publish(path, items);
@@ -245,6 +259,23 @@ impl Phpstan {
 impl DocumentObserver for Phpstan {
     fn saved(&self, _doc: ide_core::DocId, path: &Path, _text: &str) {
         self.files_saved([path.to_path_buf()]);
+    }
+
+    /// The shown ranges belong to the saved text PHPStan ran on, so an edit that
+    /// reaches the buffer before the next save would paint them on other lines
+    /// (`issue #4482`): drop them until the file is saved again.
+    fn changed(
+        &self,
+        _doc: ide_core::DocId,
+        path: &Path,
+        _version: u32,
+        _changes: &[AppliedChange],
+        _full_text: &dyn Fn() -> String,
+    ) {
+        if !path.extension().is_some_and(|e| e == "php") || !self.edited.lock().insert(path.to_path_buf()) {
+            return;
+        }
+        self.publish(path.to_path_buf(), Vec::new());
     }
 }
 
@@ -737,22 +768,31 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failing_run_is_reported_once_and_projects_without_phpstan_stay_quiet() {
         let f = Fixture::new();
-        let a = f.file("A.php");
-        f.report(&a, &["constant.notFound"]);
-        f.checker.files_saved([a.clone()]);
-        f.until("the first check", |f| f.diagnostics().len() == 1).await;
+        let (a, b) = (f.file("A.php"), f.file("B.php"));
+        let errors = serde_json::json!({"errors": 1, "messages": [
+            {"message": "Bad", "line": 2, "identifier": "constant.notFound", "ignorable": true}]});
+        let files = serde_json::json!({a.to_string_lossy(): errors, b.to_string_lossy(): errors});
+        std::fs::write(f.root.join("report"), serde_json::json!({"files": files, "errors": []}).to_string()).unwrap();
+        f.checker.files_saved([a.clone(), b.clone()]);
+        f.until("the first check", |f| f.diagnostics().len() == 2).await;
 
+        // A run is logged before it ends, and a save cancels the run in progress: each failing run
+        // is awaited by the errors it clears, A's for the first, B's for the second.
         std::fs::write(f.root.join("report"), "").unwrap();
-        for run in 2..=3 {
-            f.checker.files_saved([a.clone()]);
-            f.until("the failing check", |f| f.runs().len() == run).await;
-        }
+        f.checker.files_saved([a.clone()]);
+        f.until("the failing check", |f| f.diagnostics().len() == 3).await;
+        f.checker.files_saved([b.clone()]);
+        f.until("the second failing check", |f| f.diagnostics().len() == 4).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let notes = f.notifications();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("PHPStan check failed") && notes[0].contains("no report"), "{notes:?}");
-        // The failed check leaves no stale errors.
-        assert_eq!(f.diagnostics(), [(a.clone(), vec![Some("constant.notFound".to_string())]), (a.clone(), vec![])]);
+        // The failed checks leave no stale errors.
+        let shown = vec![Some("constant.notFound".to_string())];
+        assert_eq!(
+            f.diagnostics(),
+            [(a.clone(), shown.clone()), (b.clone(), shown), (a.clone(), vec![]), (b.clone(), vec![])]
+        );
 
         std::fs::remove_file(f.root.join("vendor/bin/phpstan")).unwrap();
         let events = f.events.lock().len();
@@ -845,6 +885,54 @@ mod tests {
         assert_eq!(f.diagnostics().len(), 1);
         f.checker.files_removed([f.root.join("src")].iter());
         assert_eq!(f.diagnostics()[1], (a, vec![]));
+        f.checker.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edit_before_the_next_save_drops_the_saved_text_diagnostics() {
+        let f = Fixture::new();
+        let a = f.file("A.php");
+        f.report(&a, &["constant.notFound"]);
+        f.checker.files_saved([a.clone()]);
+        f.until("the check", |f| f.diagnostics().len() == 1).await;
+
+        let edit = || {
+            [AppliedChange { range: ide_core::Range::point(ide_core::Pos::new(1, 0)), text: "$aaa = array();".into() }]
+        };
+        let full = || String::new();
+        DocumentObserver::changed(f.checker.as_ref(), ide_core::DocId(0), &a, 1, &edit(), &full);
+        f.until("the drop", |f| f.diagnostics().len() == 2).await;
+        assert_eq!(f.diagnostics()[1], (a.clone(), vec![]));
+        // Further edits of the same dirty buffer change nothing.
+        DocumentObserver::changed(f.checker.as_ref(), ide_core::DocId(0), &a, 2, &edit(), &full);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(f.diagnostics().len(), 2);
+
+        // The next save checks the file again.
+        f.report(&a, &["constant.notFound"]);
+        f.checker.files_saved([a.clone()]);
+        f.until("the fresh check", |f| f.diagnostics().len() == 3).await;
+        assert_eq!(f.diagnostics()[2], (a.clone(), vec![Some("constant.notFound".to_string())]));
+        f.checker.stop();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_finishing_after_an_edit_shows_nothing_until_the_next_save() {
+        let f = Fixture::new();
+        let a = f.file("A.php");
+        f.report(&a, &["constant.notFound"]);
+        f.checker.files_saved([a.clone()]);
+        let edit = [AppliedChange { range: ide_core::Range::point(ide_core::Pos::new(1, 0)), text: "\n".into() }];
+        DocumentObserver::changed(f.checker.as_ref(), ide_core::DocId(0), &a, 1, &edit, &String::new);
+        f.until("the check", |f| !f.runs().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(f.diagnostics().is_empty(), "{:?}", f.diagnostics());
+
+        f.checker.files_saved([a.clone()]);
+        f.until("the next check", |f| f.diagnostics().len() == 1).await;
+        assert_eq!(f.diagnostics()[0], (a.clone(), vec![Some("constant.notFound".to_string())]));
         f.checker.stop();
     }
 }

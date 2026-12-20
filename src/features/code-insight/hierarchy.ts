@@ -35,8 +35,27 @@ interface HierarchyState {
   /** Parent id → why its children may be missing callers. */
   notes: ReadonlyMap<string, string>;
   loading: boolean;
+  /** Ids of the expanded nodes, so a tab shown again keeps its tree open. */
+  expanded: readonly string[];
   /** Bumped per (re)query so stale responses are dropped and the tree resets. */
   generation: number;
+  /** Content tabs; the selected one's hierarchy is the state above. */
+  tabs: readonly HierarchyTab[];
+  active: number | null;
+}
+
+/** The hierarchy of a tab that isn't selected. */
+export type SavedHierarchy = Pick<
+  HierarchyState,
+  "mode" | "direction" | "root" | "children" | "failed" | "notes" | "loading" | "expanded"
+>;
+
+export interface HierarchyTab {
+  id: number;
+  /** Pinned: a new hierarchy opens beside it instead of taking its place. */
+  pinned: boolean;
+  /** Null for the selected tab. */
+  saved: SavedHierarchy | null;
 }
 
 export const ROOT_ID = "root";
@@ -49,8 +68,88 @@ export const useHierarchy = create<HierarchyState>(() => ({
   failed: new Set(),
   notes: new Map(),
   loading: false,
+  expanded: [ROOT_ID],
   generation: 0,
+  tabs: [],
+  active: null,
 }));
+
+let tabSeq = 0;
+
+function saved(s: HierarchyState): SavedHierarchy {
+  const { mode, direction, root, children, failed, notes, loading, expanded } = s;
+  return { mode, direction, root, children, failed, notes, loading, expanded };
+}
+
+/** A tab's mode, direction and root: the live state's for the selected one. */
+export function tabHierarchy(s: HierarchyState, tab: HierarchyTab): SavedHierarchy {
+  return tab.saved ?? saved(s);
+}
+
+/**
+ * As IDEA: a new hierarchy takes the place of the selected tab unless it is pinned,
+ * then it opens in a tab of its own.
+ */
+function openTab() {
+  const s = useHierarchy.getState();
+  const current = s.tabs.find((t) => t.id === s.active);
+  if (current && !current.pinned) return;
+  cancelInflight();
+  const id = ++tabSeq;
+  useHierarchy.setState({
+    tabs: [
+      ...s.tabs.map((t) => (t.id === s.active ? { ...t, saved: saved(s) } : t)),
+      { id, pinned: false, saved: null },
+    ],
+    active: id,
+    root: null,
+    children: new Map(),
+    failed: new Set(),
+    notes: new Map(),
+    loading: false,
+    expanded: [ROOT_ID],
+    generation: s.generation + 1,
+  });
+}
+
+export function selectHierarchyTab(id: number) {
+  const s = useHierarchy.getState();
+  const target = s.tabs.find((t) => t.id === id);
+  if (id === s.active || !target?.saved) return;
+  cancelInflight();
+  const next = target.saved;
+  useHierarchy.setState({
+    ...next,
+    loading: false,
+    generation: s.generation + 1,
+    active: id,
+    tabs: s.tabs.map((t) => (t.id === s.active ? { ...t, saved: saved(s) } : t.id === id ? { ...t, saved: null } : t)),
+  });
+  // Its requests were dropped when it was left: load it again.
+  if (next.loading) void loadRoot();
+}
+
+/** Closes a tab; the tool window goes with the last one. */
+export function closeHierarchyTab(id: number) {
+  const s = useHierarchy.getState();
+  const at = s.tabs.findIndex((t) => t.id === id);
+  if (at < 0) return;
+  const rest = s.tabs.filter((t) => t.id !== id);
+  if (!rest.length) {
+    closeHierarchy();
+    return;
+  }
+  if (id !== s.active) {
+    useHierarchy.setState({ tabs: rest });
+    return;
+  }
+  useHierarchy.setState({ tabs: rest, active: null });
+  selectHierarchyTab((s.tabs[at + 1] ?? s.tabs[at - 1])!.id);
+}
+
+export function pinHierarchyTab(id: number, pinned: boolean) {
+  useHierarchy.setState((s) => ({ tabs: s.tabs.map((t) => (t.id === id ? { ...t, pinned } : t)) }));
+}
 
 /** Call hierarchy requests the current tree still waits for. */
 const inflight = new Set<RequestId>();
@@ -69,8 +168,17 @@ export function resetHierarchy() {
     failed: new Set(),
     notes: new Map(),
     loading: false,
+    expanded: [ROOT_ID],
     generation: s.generation + 1,
+    tabs: [],
+    active: null,
   }));
+}
+
+/** Closes the hierarchy's content tab; with no content left the tool window hides. */
+export function closeHierarchy() {
+  resetHierarchy();
+  toolWindowService().hide("hierarchy");
 }
 
 /** The empty-result line of the hierarchy tree. */
@@ -165,12 +273,20 @@ async function loadRoot(quiet = false): Promise<RootResult> {
   if (!root) return "stale";
   const generation = s.generation + 1;
   cancelInflight();
-  useHierarchy.setState({ generation, children: new Map(), failed: new Set(), notes: new Map(), loading: true });
+  useHierarchy.setState({
+    generation,
+    children: new Map(),
+    failed: new Set(),
+    notes: new Map(),
+    loading: true,
+    expanded: [ROOT_ID],
+  });
   try {
     const { items, incomplete } = await withDocument(root.path, (doc) =>
       request(s.mode, doc, root.line, root.col, s.direction),
     );
     setChildren(generation, ROOT_ID, [rootKey(root)], items, incomplete && incompleteNote(incomplete, root.name));
+    prefetchLevels(useHierarchy.getState().children.get(ROOT_ID) ?? []);
     return "loaded";
   } catch (e) {
     if (useHierarchy.getState().generation !== generation) return "stale";
@@ -214,7 +330,8 @@ async function enclosingRoot(c: CaretContext, mode: HierarchyMode): Promise<Hier
     return null;
   }
 }
-export async function loadChildren(node: HierarchyNode) {
+/** Loads `node`'s level. `ahead`: a look-ahead load (prefetchLevels), which reports nothing. */
+export async function loadChildren(node: HierarchyNode, ahead = false) {
   const { mode, direction, generation } = useHierarchy.getState();
   const at = node.item.selectionRange.start;
   try {
@@ -228,13 +345,48 @@ export async function loadChildren(node: HierarchyNode) {
       items,
       incomplete && incompleteNote(incomplete, node.item.name),
     );
+    if (!ahead) prefetchLevels(useHierarchy.getState().children.get(node.id) ?? []);
   } catch (e) {
-    if (useHierarchy.getState().generation !== generation) return;
+    if (ahead || useHierarchy.getState().generation !== generation) return;
     useHierarchy.setState((st) => ({
       failed: new Set(st.failed).add(node.id),
       children: new Map(st.children).set(node.id, []),
     }));
     reportError(e);
+  }
+}
+
+const AHEAD_CONCURRENCY = 4;
+const ahead: HierarchyNode[] = [];
+let aheadRunning = 0;
+let aheadGeneration = -1;
+
+/**
+ * IDEA's type hierarchy shows no expand arrow on a type without subtypes (or supertypes): the
+ * level below each shown node is loaded ahead, a few requests at a time. Call hierarchies stay
+ * lazy, as in IDEA.
+ */
+export function prefetchLevels(nodes: readonly HierarchyNode[]) {
+  const { mode, generation, children } = useHierarchy.getState();
+  if (mode !== "type") return;
+  if (aheadGeneration !== generation) {
+    ahead.length = 0;
+    aheadGeneration = generation;
+  }
+  for (const n of nodes) if (!n.recursion && !children.has(n.id) && !ahead.includes(n)) ahead.push(n);
+  pumpAhead();
+}
+
+function pumpAhead() {
+  while (aheadRunning < AHEAD_CONCURRENCY && ahead.length) {
+    const node = ahead.shift()!;
+    const { generation, children } = useHierarchy.getState();
+    if (generation !== aheadGeneration || children.has(node.id)) continue;
+    aheadRunning++;
+    void loadChildren(node, true).finally(() => {
+      aheadRunning--;
+      pumpAhead();
+    });
   }
 }
 
@@ -244,6 +396,7 @@ export async function showHierarchy(mode: HierarchyMode) {
     hint("Open a file to show the hierarchy");
     return;
   }
+  openTab();
   const s = useHierarchy.getState();
   const direction = s.mode === mode ? s.direction : mode === "call" ? "incoming" : "outgoing";
   useHierarchy.setState({

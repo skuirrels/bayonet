@@ -15,7 +15,7 @@ import {
 
 export interface QueryParam {
   name: string;
-  /** `defaultValue`, if any. */
+  /** Required mapping value or `defaultValue`, if any. */
   value: string | null;
 }
 
@@ -211,6 +211,12 @@ function annotation(p: Param, name: string): Annotation | undefined {
 const isMap = (type: string) =>
   /^(java\.util\.)?(Map|MultiValueMap|HttpHeaders|LinkedMultiValueMap|HashMap)\b/.test(type);
 
+/** `name=value` of a `params`/`headers` condition. Only the first "=" divides it: `Accept=text/plain;charset=UTF-8`. */
+function condition(cond: string): [name: string, value: string | undefined] {
+  const at = cond.indexOf("=");
+  return at < 0 ? [cond.trim(), undefined] : [cond.slice(0, at).trim(), cond.slice(at + 1).trim()];
+}
+
 function endpoint(cls: ClassDecl, method: ClassDecl["methods"][number], c: Constants): Endpoint | null {
   const m = mapping(method.annotations);
   if (!m) return null;
@@ -239,15 +245,23 @@ function endpoint(cls: ClassDecl, method: ClassDecl["methods"][number], c: Const
       headers.push({ name, value: c.string(rh.args.get("defaultValue")) ?? `{{${name}}}` });
     } else if (annotation(p, "RequestBody")) bodyType = p.type || "Object";
   }
-  // `params = "a=1"` / `headers = "X-Api=1"` narrow the mapping: the request must carry them.
+  // Spring checks mapping conditions before it binds arguments or applies their defaults.
   for (const cond of [...c.strings(classMapping?.args.get("params")), ...c.strings(m.ann.args.get("params"))]) {
-    const [name, value] = cond.split("=", 2);
-    if (name && !cond.includes("!") && !query.some((q) => q.name === name.trim()))
-      query.push({ name: name.trim(), value: value?.trim() ?? null });
+    const [name, value] = condition(cond);
+    if (!name || cond.includes("!")) continue;
+    const param = query.find((q) => q.name === name);
+    if (!param) query.push({ name, value: value ?? null });
+    else if (value !== undefined) param.value = value;
   }
   for (const cond of [...c.strings(classMapping?.args.get("headers")), ...c.strings(m.ann.args.get("headers"))]) {
-    const [name, value] = cond.split("=", 2);
-    if (name && !cond.includes("!") && value !== undefined) headers.push({ name: name.trim(), value: value.trim() });
+    const [name, value] = condition(cond);
+    if (!name || cond.includes("!")) continue;
+    const key = name.toLowerCase();
+    // Spring handles media types separately and ignores their name-only conditions.
+    if (value === undefined && (key === "accept" || key === "content-type")) continue;
+    const header = headers.find((h) => h.name.toLowerCase() === key);
+    if (!header) headers.push({ name, value: value ?? `{{${name}}}` });
+    else if (value !== undefined) header.value = value;
   }
   const first = (key: string) =>
     c.string(m.ann.args.get(key)) ?? (classMapping && c.string(classMapping.args.get(key))) ?? null;

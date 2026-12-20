@@ -26,6 +26,7 @@ fn server(name: &str) -> LanguageServerConfig {
         command: name.into(),
         args: vec![],
         env: BTreeMap::new(),
+        requires_env: Vec::new(),
         root_markers: vec![],
         require_root_marker: false,
         initialization_options: None,
@@ -139,6 +140,131 @@ fn jdtls_honors_the_configured_maven_local_repository() {
 }
 
 #[test]
+fn jdtls_m2e_gets_effective_settings_with_local_repository() {
+    fn user_settings(cfg: &LanguageServerConfig) -> Option<std::path::PathBuf> {
+        let opts = serde_json::to_value(cfg.initialization_options.clone()?).ok()?;
+        opts.pointer("/settings/java/configuration/maven/userSettings")?.as_str().map(std::path::PathBuf::from)
+    }
+
+    // Configured repository, no user settings: a derived file is passed (#1739).
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("m2-repo");
+    let mut s = Settings::default();
+    s.languages.java.maven.local_repository = repo.to_string_lossy().into_owned();
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    let derived = tmp.path().join(".openidea").join("maven-settings.xml");
+    assert_eq!(user_settings(&cfg), Some(derived.clone()));
+    let text = std::fs::read_to_string(&derived).unwrap();
+    assert!(text.contains(&format!("<localRepository>{}</localRepository>", repo.to_string_lossy())));
+    // Stable across runs (no rewrite churn).
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    assert_eq!(user_settings(&cfg), Some(derived.clone()));
+
+    // User settings without `<localRepository>`: the derived copy keeps the
+    // user's mirrors and gains the configured repository.
+    let settings = tmp.path().join("mine.xml");
+    std::fs::write(&settings, "<settings><mirrors><mirror><id>m</id></mirror></mirrors></settings>").unwrap();
+    s.languages.java.maven.user_settings = settings.to_string_lossy().into_owned();
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    assert_eq!(user_settings(&cfg), Some(derived.clone()));
+    let text = std::fs::read_to_string(&derived).unwrap();
+    assert!(text.contains("<mirror><id>m</id></mirror>"));
+    assert!(text.contains(&format!("<localRepository>{}</localRepository>", repo.to_string_lossy())));
+
+    // User settings already naming the configured repository: passed through untouched.
+    let own = format!("<settings><localRepository>{}</localRepository></settings>", repo.to_string_lossy());
+    std::fs::write(&settings, &own).unwrap();
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    assert_eq!(user_settings(&cfg), Some(settings.clone()));
+
+    // Another repository: the configured one wins, as `-Dmaven.repo.local` does for `mvn`.
+    std::fs::write(&settings, "<settings>\n  <localRepository>/user/repo</localRepository><mirrors/></settings>")
+        .unwrap();
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    assert_eq!(user_settings(&cfg), Some(derived.clone()));
+    let text = std::fs::read_to_string(&derived).unwrap();
+    assert!(text.contains("<mirrors/>") && !text.contains("/user/repo"), "{text}");
+    assert_eq!(text.matches("<localRepository>").count(), 1, "{text}");
+
+    // Settings user settings unset: the configured repository has no settings file
+    // replacing `~/.m2/settings.xml` without its mirrors.
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".m2")).unwrap();
+    std::fs::write(
+        home.join(".m2/settings.xml"),
+        "<settings><mirrors><mirror><id>corp</id></mirror></mirrors></settings>",
+    )
+    .unwrap();
+    let mut only_repo = Settings::default();
+    only_repo.languages.java.maven.local_repository = repo.to_string_lossy().into_owned();
+    let file = crate::apply::maven_user_settings_for_m2e_in(tmp.path(), &only_repo, &home).unwrap();
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("<mirror><id>corp</id></mirror>"), "{text}");
+    assert!(text.contains(&format!("<localRepository>{}</localRepository>", repo.to_string_lossy())));
+    // Neither a local repository nor user settings: `~/.m2/settings.xml` is m2e's own default.
+    assert_eq!(crate::apply::maven_user_settings_for_m2e_in(tmp.path(), &Settings::default(), &home), None);
+
+    // Neither configured: no userSettings at all.
+    let mut cfg = server("jdtls");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &Settings::default());
+    assert_eq!(user_settings(&cfg), None);
+}
+
+#[test]
+fn local_repository_goes_into_every_shape_of_settings_xml() {
+    use crate::apply::with_local_repository;
+    let element = "<localRepository>/r&amp;d</localRepository>";
+    for (text, expected) in [
+        ("<settings>\n</settings>", format!("<settings>{element}\n</settings>")),
+        ("<settings><localRepository>/old</localRepository></settings>", format!("<settings>{element}</settings>")),
+        ("<settings><localRepository /></settings>", format!("<settings>{element}</settings>")),
+        (
+            "<settings xmlns=\"x\"><!-- <localRepository>/c</localRepository> --></settings>",
+            format!("<settings xmlns=\"x\">{element}<!-- <localRepository>/c</localRepository> --></settings>"),
+        ),
+        (
+            "<?xml version=\"1.0\"?>\n<!-- <settings> --><settings>\n  <localRepository>\n    /old\n  </localRepository>\n</settings>",
+            format!("<?xml version=\"1.0\"?>\n<!-- <settings> --><settings>\n  {element}\n</settings>"),
+        ),
+    ] {
+        assert_eq!(with_local_repository(text, "/r&d").as_deref(), Some(expected.as_str()), "{text}");
+    }
+    assert_eq!(with_local_repository("<settings/>", "/r"), None);
+}
+
+#[test]
+fn jdtls_m2e_reads_the_global_settings_of_the_maven_home() {
+    fn global_settings(cfg: &LanguageServerConfig) -> Option<String> {
+        let opts = serde_json::to_value(cfg.initialization_options.clone()?).ok()?;
+        opts.pointer("/settings/java/configuration/maven/globalSettings")?.as_str().map(Into::into)
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("apache-maven-3.9.9");
+    let mvn = home.join("bin").join(if cfg!(windows) { "mvn.cmd" } else { "mvn" });
+    std::fs::create_dir_all(mvn.parent().unwrap()).unwrap();
+    std::fs::write(&mvn, "").unwrap();
+    let mut s = Settings::default();
+    s.languages.java.maven.home = home.to_string_lossy().into_owned();
+    let configured = |s: &Settings| {
+        let mut cfg = server("jdtls");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), s);
+        global_settings(&cfg)
+    };
+    // No `conf/settings.xml`: nothing to pass.
+    assert_eq!(configured(&s), None);
+    let conf = home.join("conf").join("settings.xml");
+    std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+    std::fs::write(&conf, "<settings><mirrors/></settings>").unwrap();
+    let expected = dunce::canonicalize(&conf).unwrap();
+    assert_eq!(configured(&s).map(std::path::PathBuf::from), Some(expected));
+}
+
+#[test]
 fn rust_analyzer_check_command_and_toolchain() {
     if cfg!(windows) {
         return; // Unix paths and shells
@@ -198,6 +324,7 @@ fn run_configs_use_selected_interpreter_and_package_manager() {
         run("shell", "python3", &["x.py"]),
         run("django-test", "uv", &["run", "python", "manage.py", "test"]),
         run("django-test", ".venv/bin/python", &["manage.py", "test", "polls"]),
+        run("python", "uv", &["run", "--with", "rich", "--no-sync", "main.py"]),
     ];
     apply_to_run_configs(&mut configs, tmp.path(), &s);
     assert_eq!(configs[0].command, "/opt/py/bin/python3");
@@ -212,6 +339,9 @@ fn run_configs_use_selected_interpreter_and_package_manager() {
     assert_eq!(configs[5].args, ["manage.py", "test"]);
     assert_eq!(configs[6].command, "/opt/py/bin/python3");
     assert_eq!(configs[6].args, ["manage.py", "test", "polls"]);
+    // uv's own options stay with uv (#5874).
+    assert_eq!(configs[7].command, "uv");
+    assert_eq!(configs[7].args, ["run", "--with", "rich", "--no-sync", "main.py"]);
 }
 
 #[test]
@@ -585,6 +715,34 @@ fn language_server_settings_disable_add_and_override() {
 }
 
 #[test]
+fn a_server_path_to_a_jar_runs_with_java_jar() {
+    use crate::apply::server_launch_overrides;
+    use ide_core::settings::LanguageServerSettings;
+    let mut s = Settings::default();
+    let jar = "/opt/groovy/build/libs/groovy-language-server-all.JAR";
+    s.language_servers.insert(
+        "groovy-language-server".into(),
+        LanguageServerSettings { command: jar.into(), args: Some(vec!["--verbose".into()]), ..Default::default() },
+    );
+    let mut groovy = server("groovy-language-server");
+    server_launch_overrides(&mut groovy, &s);
+    assert_eq!(groovy.command, "java");
+    assert_eq!(groovy.args, ["-jar", jar, "--verbose"]);
+
+    // A project JDK is the one that runs it.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("jdk");
+    let java = crate::java::java_executable(&home);
+    std::fs::create_dir_all(java.parent().unwrap()).unwrap();
+    std::fs::write(&java, "").unwrap();
+    std::fs::write(home.join("release"), "JAVA_VERSION=\"21.0.2\"\n").unwrap();
+    s.languages.java.jdk = home.to_string_lossy().into_owned();
+    configure_server(&mut groovy, tmp.path(), tmp.path(), &s);
+    assert!(groovy.command.ends_with(&*Path::new("jdk").join(java.strip_prefix(&home).unwrap()).to_string_lossy()));
+    assert!(Path::new(&groovy.command).is_file(), "{}", groovy.command);
+}
+
+#[test]
 fn ruff_configuration_directory_resolves_files_and_validates_pyproject() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -751,6 +909,16 @@ fn env_tools_are_reported_missing_before_they_run() {
     )
     .unwrap_err();
     assert!(poetry.message.contains("Poetry is not installed"), "{}", poetry.message);
+    let conda = crate::python::create_venv_with(
+        crate::python::VenvTool::Conda,
+        &base,
+        &location,
+        none,
+        &Default::default(),
+        &|_| {},
+    )
+    .unwrap_err();
+    assert!(conda.message.contains("conda is not installed"), "{}", conda.message);
     // An existing environment is refused before any tool runs.
     std::fs::create_dir_all(&location).unwrap();
     std::fs::write(location.join("pyvenv.cfg"), "home = /python").unwrap();
@@ -764,6 +932,28 @@ fn env_tools_are_reported_missing_before_they_run() {
     )
     .unwrap_err();
     assert!(again.message.contains("already contains a virtual environment"), "{}", again.message);
+}
+
+#[test]
+fn an_existing_conda_environment_is_not_recreated() {
+    // `conda-meta/` marks a conda prefix: refuse before `conda create` would fail obscurely.
+    let dir = tempfile::tempdir().unwrap();
+    let location = dir.path().join("envs").join("ds");
+    let base = dir.path().join("python");
+    std::fs::create_dir_all(location.join("conda-meta")).unwrap();
+    fn none(_: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+    let err = crate::python::create_venv_with(
+        crate::python::VenvTool::Conda,
+        &base,
+        &location,
+        none,
+        &Default::default(),
+        &|_| {},
+    )
+    .unwrap_err();
+    assert!(err.message.contains("already contains a conda environment"), "{}", err.message);
 }
 
 #[test]
@@ -826,6 +1016,40 @@ fn custom_tool_path_replaces_the_command() {
     let mut cfg = server("zls");
     configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
     assert_eq!(cfg.command, "zls");
+}
+
+/// A server picked from a Node.js installation (nvm's `bin/tsc`, `bin/npx`) is a
+/// `#!/usr/bin/env node` script: it runs on that installation's Node, ahead of the
+/// project's Node.js interpreter.
+#[test]
+fn a_server_chosen_from_a_node_installation_runs_on_that_node() {
+    let tmp = tempfile::tempdir().unwrap();
+    let v26 = tmp.path().join("nvm/versions/node/v26.4.0/bin");
+    let v20 = tmp.path().join("node20/bin");
+    for dir in [&v26, &v20] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(exe("node")), "").unwrap();
+    }
+    std::fs::write(v26.join("tsc"), "#!/usr/bin/env node\n").unwrap();
+    let mut s = Settings::default();
+    s.languages.node.interpreter = v20.join(exe("node")).to_string_lossy().into_owned();
+    s.tools.insert(
+        "typescript-language-server".into(),
+        ide_core::settings::ToolSettings { path: v26.join("tsc").to_string_lossy().into_owned() },
+    );
+    let mut cfg = server("typescript-language-server");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    let path: Vec<std::path::PathBuf> = std::env::split_paths(&cfg.env["PATH"]).collect();
+    assert_eq!(path[..2], [v26.clone(), v20.clone()]);
+
+    // Elsewhere, the project's Node.js interpreter comes first.
+    s.tools.insert(
+        "typescript-language-server".into(),
+        ide_core::settings::ToolSettings { path: tmp.path().join("tools/tsc").to_string_lossy().into_owned() },
+    );
+    let mut cfg = server("typescript-language-server");
+    configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+    assert_eq!(std::env::split_paths(&cfg.env["PATH"]).next(), Some(v20));
 }
 
 #[test]
@@ -1332,6 +1556,37 @@ fn max_java_picks_an_older_jdk() {
     assert_eq!(free.env["JAVA_HOME"], j25.home.to_string_lossy());
 }
 
+/// #3086: `gradle-wrapper.jar` excluded by a `*.jar` rule in `.gitignore`: `gradlew` can't
+/// start, so the distribution the wrapper already unpacked runs instead.
+#[test]
+fn gradle_wrapper_without_its_jar_runs_the_unpacked_distribution() {
+    use crate::apply::gradle_command;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let plain = if cfg!(windows) { "gradle.bat" } else { "gradle" };
+    let wrapper = root.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+    std::fs::write(&wrapper, "").unwrap();
+    std::fs::create_dir_all(root.join("gradle/wrapper")).unwrap();
+    std::fs::write(
+        root.join("gradle/wrapper/gradle-wrapper.properties"),
+        "distributionUrl=https\\://services.gradle.org/distributions/gradle-4.10-bin.zip\n",
+    )
+    .unwrap();
+    let mut settings = Settings::default();
+    settings.languages.java.gradle.user_home = "user-home".into();
+    let hash = root.join("user-home/wrapper/dists/gradle-4.10-bin/7ddd1b3f");
+    let gradle = hash.join("gradle-4.10/bin").join(plain);
+    std::fs::create_dir_all(gradle.parent().unwrap()).unwrap();
+    std::fs::write(&gradle, "").unwrap();
+    // Not marked complete: possibly half unpacked.
+    assert_eq!(gradle_command(root, root, &settings), wrapper);
+    std::fs::write(hash.join("gradle-4.10-bin.zip.ok"), "").unwrap();
+    assert_eq!(gradle_command(root, root, &settings), gradle);
+    // With its jar the wrapper runs as usual.
+    std::fs::write(root.join("gradle/wrapper/gradle-wrapper.jar"), "").unwrap();
+    assert_eq!(gradle_command(root, root, &settings), wrapper);
+}
+
 #[test]
 fn gradle_settings_precedence() {
     use crate::apply::{gradle_command, gradle_env};
@@ -1833,4 +2088,26 @@ fn file_runtime_uses_nearest_virtualenv_and_explicit_project_settings_win() {
     assert_eq!(crate::apply::python_interpreter_near(root, Some(&root.join("apps/other")), &settings), Some(outer));
     settings.languages.python.interpreter = "selected/python".into();
     assert_eq!(crate::apply::python_interpreter_near(root, Some(&near), &settings), Some(root.join("selected/python")));
+}
+
+#[test]
+fn vtsls_uses_the_selected_typescript_instead_of_its_bundled_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("node_modules/typescript/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("tsserver.js"), "").unwrap();
+    let options = |version: &str| {
+        let mut s = Settings::default();
+        s.languages.typescript.version = version.into();
+        let mut cfg = server("vtsls");
+        configure_server(&mut cfg, tmp.path(), tmp.path(), &s);
+        serde_json::to_value(cfg.initialization_options).unwrap()
+    };
+    // vtsls only reads `typescript.tsdk` when `vtsls.autoUseWorkspaceTsdk` is on.
+    for version in ["workspace", lib.to_string_lossy().as_ref()] {
+        let opts = options(version);
+        assert_eq!(opts["typescript"]["tsdk"], lib.to_string_lossy().as_ref(), "{version}");
+        assert_eq!(opts["vtsls"]["autoUseWorkspaceTsdk"], true, "{version}");
+    }
+    assert!(options("bundled").pointer("/vtsls/autoUseWorkspaceTsdk").is_none());
 }

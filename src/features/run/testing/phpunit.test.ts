@@ -45,6 +45,53 @@ describe("phpunitParser", () => {
     expect(events.filter((e) => e.type === "result" && e.path.join() === sub.join())).toHaveLength(1);
   });
 
+  it.each([
+    ["/workspace/Shipping App/tests/OrderTest.php:24|n", "/workspace/Shipping App/tests/OrderTest.php"],
+    [" C:\\Shipping App\\tests\\OrderTest.php:24|r|n", "C:\\Shipping App\\tests\\OrderTest.php"],
+    ["at tests/Shipping Rates/OrderTest.php:24", "tests/Shipping Rates/OrderTest.php"],
+    ["tests/Shipping Rates/OrderTest.php:24", "tests/Shipping Rates/OrderTest.php"],
+  ])("keeps the complete failure path in %s", (details, file) => {
+    const events = run([
+      "##teamcity[testStarted name='testRates']",
+      `##teamcity[testFailed name='testRates' details='${details}']`,
+    ]);
+    expect(events).toContainEqual({
+      type: "location",
+      path: ["testRates"],
+      location: { path: file, line: 24, resolve: "path" },
+    });
+  });
+
+  it.each([
+    "at vendor/pestphp/Assert.php:10",
+    "C:\\app\\vendor\\Shipping Rates\\Assert.php:10",
+    "Could not load tests/OrderTest.php:10",
+    "I/O error while including /app/tests/OrderTest.php:10",
+    "Shipping Rates/OrderTest.php:10",
+  ])("falls back to the test hint when details contain only %s", (details) => {
+    const events = run([
+      "##teamcity[testStarted name='rates' locationHint='pest_qn://tests/Shipping Rates/OrderTest.php::rates']",
+      `##teamcity[testFailed name='rates' details='${details}']`,
+    ]);
+    expect(events).toContainEqual({
+      type: "location",
+      path: ["rates"],
+      location: { path: "tests/Shipping Rates/OrderTest.php", resolve: "path" },
+    });
+  });
+
+  it("locates an ignored Pest test after a vendor frame when the first directory contains spaces", () => {
+    const events = run([
+      "##teamcity[testStarted name='rates']",
+      "##teamcity[testIgnored name='rates' details='at vendor/Shipping Rates/Assert.php:10|r|nat Shipping Rates/OrderTest.php:24']",
+    ]);
+    expect(events).toContainEqual({
+      type: "location",
+      path: ["rates"],
+      location: { path: "Shipping Rates/OrderTest.php", line: 24, resolve: "path" },
+    });
+  });
+
   it("nests data sets under their method", () => {
     const events = run([
       `##teamcity[testSuiteStarted name='${SUITE}']`,
@@ -54,6 +101,27 @@ describe("phpunitParser", () => {
       `##teamcity[testSuiteFinished name='${SUITE}::testAdd']`,
     ]);
     expect(events[0]).toEqual({ type: "start", path: [SUITE, "testAdd", "testAdd with data set #0"] });
+  });
+
+  it("reads Pest's names and location hints", () => {
+    const events = run([
+      "##teamcity[testSuiteStarted name='Unit' locationHint='pest_qn://tests/Unit/MathTest.php' flowId='1']",
+      "##teamcity[testSuiteStarted name='Tests\\Unit\\MathTest' locationHint='pest_qn://tests/Unit/MathTest.php' flowId='1']",
+      "##teamcity[testStarted name='`division` → it divides' locationHint='pest_qn://tests/Unit/MathTest.php::`division` → it divides' flowId='1']",
+      "##teamcity[testFailed name='`division` → it divides' message='Failed asserting that 1 is identical to 2.' details='' flowId='1']",
+      "##teamcity[testSuiteStarted name='it doubles' locationHint='pest_qn://tests/Unit/MathTest.php::it doubles' flowId='1']",
+      "##teamcity[testStarted name='it doubles with data set \"(1)\"' locationHint='pest_qn://tests/Unit/MathTest.php::it doubles with data set \"(1)\"' flowId='1']",
+    ]);
+    const divides = ["Unit", "Tests\\Unit\\MathTest", "`division` → it divides"];
+    expect(events).toContainEqual({
+      type: "location",
+      path: divides,
+      location: { path: "tests/Unit/MathTest.php", resolve: "path" },
+    });
+    expect(events).toContainEqual({
+      type: "start",
+      path: ["Unit", "Tests\\Unit\\MathTest", "it doubles", 'it doubles with data set "(1)"'],
+    });
   });
 
   it("unescapes TeamCity values", () => {
@@ -118,6 +186,7 @@ describe("command lines", () => {
     expect(frameworkFor({ kind: "phpunit", command: "vendor/bin/phpunit", args: [] })).toBe("phpunit");
     expect(frameworkFor({ kind: "composer", command: "composer", args: ["run-script", "test"] })).toBe("auto");
     expect(frameworkFor({ kind: "shell", command: "php", args: ["vendor/bin/phpunit"] })).toBe("phpunit");
+    expect(frameworkFor({ kind: "shell", command: "vendor/bin/pest", args: ["--parallel"] })).toBe("phpunit");
     expect(createTestParser({ kind: "phpunit", command: "phpunit", args: [] })).toBeDefined();
     expect(withTestReporting({ kind: "phpunit", command: "phpunit", args: ["tests"] }).args).toEqual([
       "--teamcity",
@@ -153,5 +222,21 @@ describe("command lines", () => {
       "/(App\\\\Tests\\\\CalcTest::testAdd( with data set .*)?)$/",
     );
     expect(phpunitFilter([[SUITE]])).toBe("/(App\\\\Tests\\\\CalcTest::.*)$/");
+  });
+
+  it("filters Pest tests, data sets and their class by the names Pest prints", () => {
+    const cls = "Tests\\Unit\\MathTest";
+    expect(phpunitFilter([["Unit", cls, "it fails on purpose"]])).toBe(
+      "/(Tests\\\\Unit\\\\MathTest::it fails on purpose( with data set .*)?)$/",
+    );
+    expect(phpunitFilter([["Unit", cls, "`division` → `by zero` → Throws"]])).toBe(
+      "/(Tests\\\\Unit\\\\MathTest::`division` → `by zero` → Throws( with data set .*)?)$/",
+    );
+    expect(phpunitFilter([["Unit", cls, "Adds"]])).toBe("/(Tests\\\\Unit\\\\MathTest::Adds( with data set .*)?)$/");
+    expect(phpunitFilter([["Unit", cls, "it doubles", 'it doubles with data set "(2)"']])).toBe(
+      "/(Tests\\\\Unit\\\\MathTest::it doubles( with data set .*)?)$/",
+    );
+    expect(phpunitFilter([["Unit", cls]])).toBe("/(Tests\\\\Unit\\\\MathTest::.*)$/");
+    expect(phpunitFilter([["/app/phpunit.xml", "Unit"]])).toBe("/(Unit::.*)$/");
   });
 });

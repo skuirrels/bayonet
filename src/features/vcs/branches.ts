@@ -1,7 +1,7 @@
 /** Branches popup model: grouping, ordering and filtering (pure). */
 import type { Branch } from "@/bindings";
 import { tx } from "@/platform/i18n";
-import { fuzzyMatch } from "@/ui/match";
+import { wordMatch } from "@/ui/match";
 
 export interface PopupAction {
   id: string;
@@ -178,13 +178,16 @@ export function shortRemoteName(name: string): string {
 
 export const MAX_RECENT = 5;
 
-/** Recently checked-out local branches other than the current one, newest first. */
+/**
+ * Recently checked-out local branches, newest first, led by the current branch (the last one
+ * checked out), as IntelliJ IDEA's Recent group is; none while no other branch was checked out.
+ */
 export function recentLocal(local: readonly Branch[], recent: readonly string[]): Branch[] {
   const byName = new Map(local.map((b) => [b.name, b]));
-  return recent
-    .map((n) => byName.get(n))
-    .filter((b): b is Branch => !!b && !b.current)
-    .slice(0, MAX_RECENT);
+  const others = recent.map((n) => byName.get(n)).filter((b): b is Branch => !!b && !b.current);
+  if (!others.length) return [];
+  const current = local.find((b) => b.current);
+  return [...(current ? [current] : []), ...others].slice(0, MAX_RECENT);
 }
 
 /** Tags, newest version first. */
@@ -193,7 +196,7 @@ export const sortTags = (tags: readonly string[]) =>
 
 /**
  * Rows for the Branches popup: actions (separated by group), then the collapsible
- * Recent (recently checked-out local branches other than the current one), Local,
+ * Recent (recently checked-out local branches, the current one first), Local,
  * Remote and Tags groups. Recent is open by default, Local only without Recent,
  * Remote and Tags closed; `options.expanded` holds the user's choices. Names are
  * grouped by prefix into folders unless `groupByPrefix` is off. With a query:
@@ -213,7 +216,7 @@ export function buildBranchRows(
   const q = query.trim();
   const match = (text: string): number[] | null | false => {
     if (!q) return null;
-    return fuzzyMatch(text, q) ?? false;
+    return wordMatch(text, q) ?? false;
   };
   const open = (key: string, byDefault: boolean) => !!q || (expanded.get(key) ?? byDefault);
   const rows: BranchRow[] = actionRows(actions, match, !q);
@@ -234,7 +237,8 @@ export function buildBranchRows(
     const children = prefixTreeRows(items, {
       keyPrefix: `folder:${group}:`,
       depth: 1,
-      grouped: groupByPrefix,
+      // Recent is a few full names; folders would hide the current branch that leads it.
+      grouped: groupByPrefix && group !== "recent",
       isOpen: (k, path, inner) =>
         open(
           k,

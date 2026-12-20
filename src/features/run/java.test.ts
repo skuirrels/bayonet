@@ -62,6 +62,16 @@ describe("scanJvmTargets (Java)", () => {
     expect(pick("class B {\n  void main() {}\n}", "B.java")).toEqual([[1, "main", "B", null, false]]);
   });
 
+  it("a Java 25 compact source file's top-level main runs the file's implicit class", () => {
+    const src = "// Run: java Hi.java\nenum Day { MONDAY }\n\nvoid main() {\n  IO.println(Day.MONDAY);\n}\n";
+    expect(pick(src, "examples/Hi.java")).toEqual([[3, "main", "Hi", null, false]]);
+    expect(scanJvmTargets(src, "examples/Hi.java", false)[0]).toMatchObject({ instance: true, compact: true });
+    expect(pick("static void main(String[] args) {}\nvoid helper() {}", "Tool.java")).toEqual([
+      [0, "main", "Tool", null, false],
+    ]);
+    expect(pick("void helper() {}\nint main(String[] a) { return 0; }", "Tool.java")).toEqual([]);
+  });
+
   it("finds JUnit tests, nested @Nested classes and multi-line annotations", () => {
     const src = [
       "package a.b;", // 0
@@ -92,6 +102,29 @@ describe("scanJvmTargets (Java)", () => {
       [13, "test", "a.b.OrderTest$WhenEmpty", "fails", false],
       [15, "suite", "a.b.OrderTest$Fixture", null, false],
       [16, "test", "a.b.OrderTest$Fixture", "inner", false],
+    ]);
+  });
+
+  it("recognizes test targets named with non-ASCII (Chinese) identifiers", () => {
+    const src = [
+      "package a.b;", // 0
+      "import org.junit.jupiter.api.Test;",
+      "public class GutterTest {", // 2
+      "  @Test public void 蚂蚁拉取订单测试() {}", // 3
+      "  @Test public void test报价() {}", // 4
+      "  @Test public void englishMethodName() {}", // 5
+      "}",
+      "class 出票联盟测试 {", // 7
+      "  @Test public void englishMethodName() {}", // 8
+      "}",
+    ].join("\n");
+    expect(pick(src, "src/test/java/a/b/GutterTest.java")).toEqual([
+      [2, "suite", "a.b.GutterTest", null, false],
+      [3, "test", "a.b.GutterTest", "蚂蚁拉取订单测试", false],
+      [4, "test", "a.b.GutterTest", "test报价", false],
+      [5, "test", "a.b.GutterTest", "englishMethodName", false],
+      [7, "suite", "a.b.出票联盟测试", null, false],
+      [8, "test", "a.b.出票联盟测试", "englishMethodName", false],
     ]);
   });
 
@@ -227,6 +260,31 @@ describe("application configurations", () => {
       module: "m",
       cwd: null,
       args: ["-cp", "${testClasspath}", "a.Tool"],
+    });
+  });
+
+  it("runs a main class as Spring Boot when the annotation carries @SpringBootApplication", () => {
+    const rel = "src/main/java/shop/GatewayApp.java";
+    const cloud =
+      "package shop;\n@SpringCloudApplication\nclass GatewayApp {\n public static void main(String[] a) {}\n}";
+    expect(
+      targetConfig(
+        detectRunTargets(cloud, rel).find((t) => t.kind === "main")!,
+        rel,
+        maven,
+        cloud,
+      ),
+    ).toMatchObject({
+      kind: "spring-boot",
+    });
+    // A project annotation: project detection found the application.
+    const own = "package shop;\n@ShopApplication\nclass GatewayApp {\n public static void main(String[] a) {}\n}";
+    const main = detectRunTargets(own, rel).find((t) => t.kind === "main")!;
+    expect(targetConfig(main, rel, maven, own)).toMatchObject({ kind: "application" });
+    const detected = { ...applicationConfig({ className: "shop.GatewayApp" }, rel), kind: "spring-boot" as const };
+    expect(targetConfig(main, rel, [...maven, detected], own)).toMatchObject({
+      id: "application:shop.GatewayApp",
+      kind: "spring-boot",
     });
   });
 
@@ -505,6 +563,52 @@ describe("temporary configurations", () => {
     expect(buildRows(configs, "x", app, temporary)[0]?.type).not.toBe("save");
     // Not a desktop app in tests: saving fails at the IPC layer but the config stops being temporary.
     await saveTemporary(app.id).catch(() => undefined);
+    expect(useRun.getState().temporary).toEqual([]);
+  });
+
+  it("reuse the detected configuration of the same Maven goal instead of adding a temporary one", () => {
+    const detected = cfg({ id: "maven:package", kind: "maven", name: "mvn package", args: ["package"] });
+    useRun.setState({ configs: [detected] });
+    const goal = cfg({
+      id: "maven:goal:pom.xml:package",
+      kind: "maven",
+      name: "demo [package]",
+      args: ["package"],
+      detected: false,
+    });
+    expect(adoptTemporary(goal)).toBe(detected);
+    expect(useRun.getState().temporary).toEqual([]);
+    expect(useRun.getState().selectedId).toBe(detected.id);
+  });
+
+  it("reuse a Maven goal configuration with the same command line, but not across goals, flags, builds or tools", () => {
+    const detected = cfg({ id: "maven:package", kind: "maven", name: "mvn package", args: ["package"] });
+    useRun.setState({ configs: [detected] });
+    const goal = (over: Partial<RunConfig>): RunConfig =>
+      cfg({ id: "maven:goal:pom.xml:package", kind: "maven", args: ["package"], detected: false, ...over });
+    expect(adoptTemporary(goal({}))).toBe(detected);
+    expect(
+      adoptTemporary(goal({ id: "maven:goal:pom.xml:package.skipTests", args: ["package", "-DskipTests"] })).id,
+    ).toBe("maven:goal:pom.xml:package.skipTests");
+    expect(adoptTemporary(goal({ id: "maven:goal:pom.xml:clean", args: ["clean"] })).id).toBe(
+      "maven:goal:pom.xml:clean",
+    );
+    expect(adoptTemporary(goal({ id: "maven:goal:core/pom.xml:package", args: ["package"], cwd: "core" })).id).toBe(
+      "maven:goal:core/pom.xml:package",
+    );
+    expect(adoptTemporary(goal({ id: "gradle:task:...:package", kind: "gradle", command: "gradle" })).id).toBe(
+      "gradle:task:...:package",
+    );
+    const { configs, temporary } = useRun.getState();
+    expect(temporary).toHaveLength(4);
+    expect(configs.filter((c) => !temporary.includes(c.id))).toEqual([detected]);
+  });
+
+  it("reuse the detected configuration of the same Gradle tasks", () => {
+    const detected = cfg({ id: "gradle:test", kind: "gradle", name: "gradle test", args: ["test"], isTest: true });
+    useRun.setState({ configs: [detected] });
+    const task = cfg({ id: "gradle:task:...:test", kind: "gradle", args: ["test"], detected: false });
+    expect(adoptTemporary(task)).toBe(detected);
     expect(useRun.getState().temporary).toEqual([]);
   });
 });

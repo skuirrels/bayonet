@@ -16,6 +16,7 @@
 //! projects) and folders linked with `openidea-plugin link` (`links.json`).
 
 mod api;
+mod hover;
 mod icon_extensions;
 mod icon_patterns;
 mod icon_settings;
@@ -38,6 +39,7 @@ pub mod views;
 pub mod web;
 
 pub use api::{FileSecretStore, HostWorkspace, PluginWorkspace, SecretStore};
+pub(crate) use hover::merge as merge_hover;
 pub use icons::{
     MAX_PLUGIN_ICON, map_asset as icon_theme_map_asset, plugin_icon, sanitize_svg, svg_prefix as icon_theme_svg_prefix,
 };
@@ -61,7 +63,8 @@ use ide_extension::{
 use ide_language::plugin_point::PluginLanguages;
 use ide_language::{LanguageConfig, ProgramPin};
 use ide_plugin::{
-    Actor, ActorError, CANCELLED, CallError, HostApi, Invocation, Limits, PluginEngine, Runtime, RuntimeSetup,
+    Actor, ActorError, CANCELLED, CallError, HostApi, HostError, Invocation, Limits, PluginEngine, Runtime,
+    RuntimeSetup,
 };
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -333,6 +336,10 @@ pub struct PluginHost {
     initial_load: (Mutex<bool>, Condvar),
     /// `on-startup-finished` has fired.
     startup_finished: AtomicBool,
+    /// Language, file and view activation events fired so far (with their project), so a plugin
+    /// installed or synced afterwards (a remote server gets its packages after the window opened
+    /// files) still activates for a Twig file that is already open.
+    fired_activations: Mutex<Vec<(ActivationEvent, Option<PathBuf>)>>,
     /// The theme last announced with `ThemeChanged`.
     announced_theme: Mutex<Option<ActiveTheme>>,
     /// [`PluginLanguages::revision`] last announced with `LanguagesChanged`.
@@ -414,6 +421,7 @@ impl PluginHost {
             lifecycle: Mutex::new(()),
             initial_load: (Mutex::new(false), Condvar::new()),
             startup_finished: AtomicBool::new(false),
+            fired_activations: Mutex::new(Vec::new()),
             announced_theme: Mutex::new(None),
             announced_languages: AtomicU64::new(0),
             path_var: RwLock::new(Arc::new(|| std::env::var_os("PATH"))),
@@ -522,6 +530,16 @@ impl PluginHost {
 
     /// Fires an activation event from the UI (`on-language:rust`, `on-file:…`, `on-view:…`).
     pub fn activation_event(&self, event: &ActivationEvent, project: Option<&Path>) {
+        {
+            let mut fired = self.fired_activations.lock();
+            let entry = (event.clone(), project.map(Path::to_path_buf));
+            if !fired.contains(&entry) {
+                if fired.len() >= MAX_FIRED_ACTIVATIONS {
+                    fired.remove(0);
+                }
+                fired.push(entry);
+            }
+        }
         let targets: Vec<_> = self
             .plugins
             .read()
@@ -1076,11 +1094,84 @@ impl PluginHost {
         })
     }
 
+    /// The Services pane of node `key` of the plugin's `location = "services"`
+    /// view `view`.
+    pub fn service_detail(
+        &self,
+        id: &str,
+        view: &str,
+        key: &str,
+        invocation: Invocation,
+    ) -> IdeResult<Vec<ide_plugin::ServiceTab>> {
+        self.services_view(id, view)?;
+        let (view, key) = (view.to_owned(), key.to_owned());
+        self.code_call(id, invocation, "rendering the service's pane", move |rt, inv| {
+            rt.service_detail(&view, &key, inv)
+        })
+    }
+
+    /// Runs the program of the log tab `tab` of node `key`'s pane, with the
+    /// arguments of the toggles in `on`, streaming its output until it exits
+    /// or `cancel` fires; returns its exit code. The pane is asked of the
+    /// plugin again, so the UI never names what runs. Needs the plugin's
+    /// `process:<program>` grant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_service_log(
+        &self,
+        id: &str,
+        view: &str,
+        key: &str,
+        tab: &str,
+        on: &[String],
+        invocation: Invocation,
+        cancel: &ide_core::CancellationToken,
+        on_line: &dyn Fn(PluginOutputLine),
+    ) -> IdeResult<Option<i32>> {
+        if cancel.is_cancelled() {
+            return Err(IdeError::cancelled());
+        }
+        let cwd = invocation.workspace_root.clone();
+        let tabs = self.service_detail(id, view, key, invocation)?;
+        let Some(ide_plugin::ServicePane::Log(log)) = tabs.into_iter().find(|t| t.id == tab).map(|t| t.body) else {
+            return Err(IdeError::not_found(format!("the pane of {key:?} has no log tab {tab:?}")));
+        };
+        let toggled = log.toggles.into_iter().filter(|t| on.contains(&t.id)).flat_map(|t| t.args);
+        let args: Vec<String> = log.args.into_iter().chain(toggled).collect();
+        let plugin =
+            self.plugins.read().get(id).cloned().ok_or_else(|| IdeError::not_found(format!("plugin {id:?}")))?;
+        let cap = Capability::Process(log.program.clone());
+        if !plugin.meta.lock().granted.iter().any(|g| g.covers(&cap)) {
+            let denied = HostError::Denied(cap.to_string()).to_string();
+            return Err(IdeError::new(ide_core::error::ErrorKind::PermissionDenied, denied));
+        }
+        let api = api::PluginApi { pkg: plugin.pkg.clone(), shared: self.shared.clone() };
+        api.stream_process(&log.program, args, cwd.as_deref(), cancel, on_line).map_err(|e| match e {
+            HostError::Cancelled => IdeError::cancelled(),
+            e @ HostError::Denied(_) => IdeError::new(ide_core::error::ErrorKind::PermissionDenied, e.to_string()),
+            HostError::NotFound(m) => IdeError::not_found(m),
+            HostError::Invalid(m) => IdeError::invalid(m),
+            e => IdeError::unavailable(e.to_string()),
+        })
+    }
+
     fn declared_view(&self, id: &str, view: &str) -> IdeResult<()> {
         let declared = [ui_points::VIEWS, ui_points::CUSTOM_EDITORS]
             .iter()
             .any(|point| self.ui.items(point, Some(id)).iter().any(|i| i.key == view));
         if declared { Ok(()) } else { Err(IdeError::not_found(format!("plugin {id:?} declares no view {view:?}"))) }
+    }
+
+    fn services_view(&self, id: &str, view: &str) -> IdeResult<()> {
+        let services = self
+            .ui
+            .items(ui_points::VIEWS, Some(id))
+            .iter()
+            .any(|i| i.key == view && i.decl["location"].as_str() == Some(ui_points::SERVICES_LOCATION));
+        if services {
+            Ok(())
+        } else {
+            Err(IdeError::not_found(format!("plugin {id:?} declares no services view {view:?}")))
+        }
     }
 
     /// One call into a plugin's code for the UI: checks it may run (asking
@@ -1816,8 +1907,12 @@ impl PluginHost {
             meta.pending = pending;
             meta.status = if plugin.manifest().wasm.is_some() { PluginStatus::Inactive } else { PluginStatus::Static };
         }
-        let eager = plugin.manifest().activation.contains(&ActivationEvent::StartupFinished)
-            && self.startup_finished.load(Ordering::Acquire);
+        let eager = (plugin.manifest().activation.contains(&ActivationEvent::StartupFinished)
+            && self.startup_finished.load(Ordering::Acquire))
+            || self.fired_activations.lock().iter().any(|(event, project)| {
+                (plugin.dev_root.is_none() || plugin.dev_root == *project)
+                    && plugin.manifest().activation.iter().any(|a| activation_matches(a, event))
+            });
         if eager {
             let _ = self.ensure_active(plugin, None);
         }
@@ -2252,6 +2347,9 @@ fn request_for<'a>(subject: &Subject, m: &'a Manifest, hash: &'a str, declared: 
 fn counts(m: &Manifest) -> Vec<ContributionCount> {
     m.declaration_counts().into_iter().map(|(point, count)| ContributionCount { point, count }).collect()
 }
+
+/// How many fired activation events [`PluginHost::activation_event`] remembers (oldest dropped first).
+const MAX_FIRED_ACTIVATIONS: usize = 512;
 
 fn activation_matches(declared: &ActivationEvent, fired: &ActivationEvent) -> bool {
     match (declared, fired) {

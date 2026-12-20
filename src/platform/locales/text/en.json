@@ -1,4 +1,6 @@
 {
+  "Overwrite existing branch": "Overwrite existing branch",
+  "Branch '{n}' already exists": "Branch '{n}' already exists",
   "Cannot copy reference": "Cannot copy reference",
   "Decompiled assembly (read-only).": "Decompiled assembly (read-only).",
   "Connect through:": "Connect through:",
@@ -47,6 +49,9 @@
   "Xdebug is not loaded in PHP {version}": "Xdebug is not loaded in PHP {version}",
   "{php} runs without Xdebug, so breakpoints are skipped. Install Xdebug 3 for this PHP or choose another PHP interpreter.": "{php} runs without Xdebug, so breakpoints are skipped. Install Xdebug 3 for this PHP or choose another PHP interpreter.",
   "Open PHP Settings": "Open PHP Settings",
+  "Type your answer": "Type your answer",
+  "Recommended": "Recommended",
+  "No preview": "No preview",
   "Running in the background": "Running in the background",
   "Couldn't stop the background task": "Couldn't stop the background task",
   "Open Solution…": "Open Solution…",

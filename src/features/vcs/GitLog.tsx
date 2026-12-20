@@ -28,6 +28,7 @@ import {
   EmptyState,
   Icon,
   IconButton,
+  Menu,
   SearchField,
   SplitGroup,
   SplitHandle,
@@ -55,7 +56,6 @@ import {
   goToChild,
   goToParent,
   initLogBranchFilter,
-  isPushed,
   isMine,
   loadMore,
   logState,
@@ -633,9 +633,18 @@ const DATE_OPTIONS: { label: string; days: number }[] = [
   { label: "Last Year", days: 365 },
 ];
 
-function menuBelow(anchor: HTMLElement | ReactMouseEvent<HTMLElement>, items: MenuItem[]) {
-  const r = ("currentTarget" in anchor ? anchor.currentTarget : anchor).getBoundingClientRect();
-  showContextMenu({ x: r.left, y: r.bottom + 2 }, items);
+/**
+ * A toolbar button's dropdown, anchored to the button: a second click on it closes the menu
+ * instead of reopening it, as in IDEA. Returns the opener and the element to render.
+ */
+function useDropdownMenu() {
+  const [menu, setMenu] = useState<{ anchor: HTMLElement; items: MenuItem[] } | null>(null);
+  const open = (anchor: HTMLElement | ReactMouseEvent<HTMLElement>, items: MenuItem[]) => {
+    const el = "currentTarget" in anchor ? anchor.currentTarget : anchor;
+    setMenu((m) => (m?.anchor === el ? null : { anchor: el, items }));
+  };
+  const dropdown = menu && <Menu open anchor={menu.anchor} items={menu.items} onClose={() => setMenu(null)} />;
+  return [open, dropdown] as const;
 }
 
 interface LogFilter {
@@ -711,6 +720,7 @@ function FilterBar() {
   }, [repositories, filters.repositories, version, logGeneration]);
   const [text, setText] = useState(filters.text);
   const [branchAnchor, setBranchAnchor] = useState<HTMLElement | null>(null);
+  const [menuBelow, dropdown] = useDropdownMenu();
   // Filters that do not fit move behind a chevron, like a toolbar's overflow.
   const groupRef = useRef<HTMLSpanElement>(null);
   const [hiddenFrom, setHiddenFrom] = useState(Infinity);
@@ -860,7 +870,7 @@ function FilterBar() {
     {
       label: "Branch",
       value: filters.range || filters.branches.join(", ") || null,
-      onOpen: setBranchAnchor,
+      onOpen: (anchor: HTMLElement) => setBranchAnchor((open) => (open === anchor ? null : anchor)),
       onClear: () => setLogBranches([]),
     },
     {
@@ -938,6 +948,7 @@ function FilterBar() {
           }}
         />
       )}
+      {dropdown}
       {branchAnchor && (
         <BranchFilterPopup
           anchor={branchAnchor}
@@ -1123,10 +1134,7 @@ export function commitMenu(c: Commit, selection: Commit[] = [c]): MenuItem[] {
   const many = selection.length > 1 && selection.some((x) => commitKey(x) === commitKey(c));
   const head = (commitRepo(c) ? useVcs.getState().heads[commitRepo(c)!]?.head : useVcs.getState().branch?.head) ?? null;
   const { outgoing } = useGitLog.getState();
-  const pushed = (x: Commit) =>
-    commitRepo(x) === undefined ? !!outgoing && !outgoing.has(x.id) : isPushed(commitKey(x));
   if (many) {
-    const anyPushed = selection.some(pushed);
     return [
       { kind: "action", action: "vcs.log.copyRevision", arg: selection, label: "Copy Revision Numbers" },
       { kind: "action", action: "vcs.log.createPatch", arg: selection },
@@ -1137,11 +1145,10 @@ export function commitMenu(c: Commit, selection: Commit[] = [c]): MenuItem[] {
       { kind: "separator" },
       { kind: "action", action: "vcs.log.revert", arg: selection, label: "Revert Commits" },
       { kind: "separator" },
-      { kind: "action", action: "vcs.log.squashCommits", arg: selection, disabled: anyPushed },
-      { kind: "action", action: "vcs.log.dropCommit", arg: selection, label: "Drop Commits", disabled: anyPushed },
+      { kind: "action", action: "vcs.log.squashCommits", arg: selection },
+      { kind: "action", action: "vcs.log.dropCommit", arg: selection, label: "Drop Commits" },
     ];
   }
-  const pushedCommit = pushed(c);
   // Without an upstream there is no outgoing set: allow pushing up to any commit of HEAD.
   const canPushHere =
     !!head &&
@@ -1166,11 +1173,11 @@ export function commitMenu(c: Commit, selection: Commit[] = [c]): MenuItem[] {
     { kind: "action", action: "vcs.log.revert", arg: c },
     { kind: "action", action: "vcs.log.undoCommit", arg: c },
     { kind: "separator" },
-    { kind: "action", action: "vcs.log.editMessage", arg: c, disabled: pushedCommit },
-    { kind: "action", action: "vcs.log.fixup", arg: c, disabled: pushedCommit },
-    { kind: "action", action: "vcs.log.squashInto", arg: c, disabled: pushedCommit },
-    { kind: "action", action: "vcs.log.dropCommit", arg: c, disabled: pushedCommit },
-    { kind: "action", action: "vcs.log.interactiveRebase", arg: c, disabled: pushedCommit },
+    { kind: "action", action: "vcs.log.editMessage", arg: c },
+    { kind: "action", action: "vcs.log.fixup", arg: c },
+    { kind: "action", action: "vcs.log.squashInto", arg: c },
+    { kind: "action", action: "vcs.log.dropCommit", arg: c },
+    { kind: "action", action: "vcs.log.interactiveRebase", arg: c },
     { kind: "action", action: "vcs.log.pushUpToHere", arg: c, disabled: !canPushHere },
     { kind: "separator" },
     {
@@ -2174,6 +2181,7 @@ export function RefLabels({
  */
 export function CommitDetails({ commits }: { commits: Commit[] }) {
   const scope = useContext(LogIdContext);
+  const [menuBelow, dropdown] = useDropdownMenu();
   const shown = useGitLog((s) => s.shownLog);
   const active = !scope || scope === shown;
   const readOnly = useReadOnlyLog();
@@ -2502,6 +2510,7 @@ export function CommitDetails({ commits }: { commits: Commit[] }) {
   const selectedChange = chosenChanges.length === 1 ? chosenChanges[0] : undefined;
   return (
     <div className={styles.details}>
+      {dropdown}
       {embedded ? (
         <SplitGroup
           orientation={diffLocation === "right" ? "horizontal" : "vertical"}

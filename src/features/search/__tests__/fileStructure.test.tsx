@@ -42,13 +42,32 @@ const rows = () => screen.getAllByRole("treeitem").map((r) => r.textContent);
 afterEach(() => act(() => useFileStructurePopup.setState({ open: false })));
 
 describe("File Structure popup", () => {
-  it("shows the outline as an expanded tree; ←/→ collapse and expand", () => {
+  it("shows the outline as an expanded tree; ←/→ collapse and expand until a query is typed", () => {
     const input = open();
     expect(rows()).toEqual(["OrderController", "list", "create", "helper"]);
     // The first symbol is preselected; ← collapses it, → expands it again.
     fireEvent.keyDown(input, { key: "ArrowLeft" });
     expect(rows()).toEqual(["OrderController", "helper"]);
     fireEvent.keyDown(input, { key: "ArrowRight" });
+    expect(rows()).toEqual(["OrderController", "list", "create", "helper"]);
+  });
+
+  it("leaves ←/→ to the query's caret once something is typed", () => {
+    const input = open();
+    fireEvent.change(input, { target: { value: "order" } });
+    const shown = rows();
+    expect(fireEvent.keyDown(input, { key: "ArrowLeft" })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "ArrowRight" })).toBe(true);
+    expect(rows()).toEqual(shown);
+    expect(input).toHaveValue("order");
+  });
+
+  it("collapses and expands from the tree itself", () => {
+    open();
+    const tree = screen.getAllByRole("tree")[0]!;
+    fireEvent.keyDown(tree, { key: "ArrowLeft" });
+    expect(rows()).toEqual(["OrderController", "helper"]);
+    fireEvent.keyDown(tree, { key: "ArrowRight" });
     expect(rows()).toEqual(["OrderController", "list", "create", "helper"]);
   });
 
@@ -59,6 +78,22 @@ describe("File Structure popup", () => {
     fireEvent.click(screen.getByLabelText("Narrow down on typing"));
     expect(useStructureOptions.getState().narrowDown).toBe(false);
     expect(rows()).toEqual(["OrderController", "list", "create", "helper"]);
+  });
+
+  it("shows a Vue component's script declarations nested under its script block", () => {
+    useOutline.setState({
+      path: "/p/App.vue",
+      doc: 1,
+      loading: false,
+      error: null,
+      items: [
+        item("template", "module", 0),
+        { ...item("script", "module", 4), children: [item("App", "function", 8), item("size", "variable", 12)] },
+      ],
+    });
+    render(<FileStructureOverlay />);
+    act(() => useFileStructurePopup.setState({ open: true }));
+    expect(rows()).toEqual(["template", "script", "App", "size"]);
   });
 
   it("Esc clears the filter first, then closes", () => {

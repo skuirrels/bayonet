@@ -35,7 +35,13 @@ const LENS_KINDS = new Set<SymbolKind>([
 const MAX_PER_PASS = 40;
 const CONCURRENCY = 4;
 /** Lines above/below the viewport that are counted too, so scrolling feels instant. */
-const MARGIN_LINES = 60;
+const MARGIN_LINES = 10;
+/**
+ * Passes that ask again for a count that came back incomplete. Servers call an empty answer
+ * incomplete while any of their progress runs, and jdtls reports progress for a few
+ * milliseconds around many requests without settling afterwards.
+ */
+const INCOMPLETE_RETRIES = 3;
 const usagesBackoff = featureBackoff();
 
 export interface LensTarget {
@@ -114,7 +120,10 @@ class UsagesLensPlugin {
   private outline: { doc: Text; targets: LensTarget[] } | null = null;
   private generation = 0;
   private pending = new Set<RequestId>();
-  private incomplete = false;
+  /** Keys whose count came back incomplete (the server was indexing): not shown, asked again once it settles. */
+  private incomplete = new Set<string>();
+  /** Times each key's count came back incomplete, for the passes that ask again before it settles. */
+  private retries = new Map<string, number>();
   private unsubscribe: () => void;
   private offReady: () => void;
   private offSettled: () => void;
@@ -128,10 +137,15 @@ class UsagesLensPlugin {
     // Counts computed while the server was indexing may be incomplete.
     this.offReady = onLspRefresh("codeLens", () => {
       this.cache.clear();
+      this.incomplete.clear();
+      this.retries.clear();
       this.refresh();
     });
     this.offSettled = onServerSettled(() => {
-      if (this.incomplete) this.refresh();
+      if (!this.incomplete.size) return;
+      this.incomplete.clear();
+      this.retries.clear();
+      this.refresh();
     });
     this.offBlame = onBlameInvalidated(() => this.refresh());
   }
@@ -165,11 +179,12 @@ class UsagesLensPlugin {
     }
     const text = view.state.doc;
     const wanted = () => gen === this.generation && view.state.doc === text;
-    this.incomplete = false;
     // Blame runs beside the reference requests; it never holds up the counts.
     const blame = authors ? blameFor(doc.path, text) : Promise.resolve(null);
     if (this.cacheDoc !== text) {
       this.cache = new Map();
+      this.incomplete = new Set();
+      this.retries = new Map();
       this.cacheDoc = text;
     }
     try {
@@ -185,8 +200,9 @@ class UsagesLensPlugin {
         .filter((t) => t.line >= firstLine && t.line <= lastLine)
         .slice(0, MAX_PER_PASS);
       const key = (t: LensTarget) => `${t.line}:${t.col}:${t.name}`;
-      const todo = usages ? visible.filter((t) => !this.cache.has(key(t))) : [];
+      const todo = usages ? visible.filter((t) => !this.cache.has(key(t)) && !this.incomplete.has(key(t))) : [];
       let unavailable = false;
+      let retry = false;
       for (let i = 0; i < todo.length && !unavailable; i += CONCURRENCY) {
         await Promise.all(
           todo.slice(i, i + CONCURRENCY).map(async (t) => {
@@ -207,8 +223,13 @@ class UsagesLensPlugin {
                 );
               }, wanted);
               if (wanted()) {
-                if (incomplete) this.incomplete = true;
-                else this.cache.set(key(t), refs.length);
+                if (!incomplete) this.cache.set(key(t), refs.length);
+                else {
+                  const tries = (this.retries.get(key(t)) ?? 0) + 1;
+                  this.retries.set(key(t), tries);
+                  if (tries > INCOMPLETE_RETRIES) this.incomplete.add(key(t));
+                  else retry = true;
+                }
               }
             } catch (e) {
               if (wanted() && isUnavailable(e)) unavailable = true;
@@ -220,6 +241,7 @@ class UsagesLensPlugin {
         if (!wanted()) return;
       }
       if (unavailable) usagesBackoff.mark(doc.doc);
+      if (retry) this.schedule();
       const lines = await blame;
       if (!wanted()) return;
       const lenses: CodeLens[] = [];

@@ -535,9 +535,14 @@ impl vcs::Host for StoreData {
             return Ok(Err(e));
         }
         let root = self.table.get(&project)?.root.clone();
-        Ok(self
-            .host
-            .vcs_status(&root)
+        // A full working-tree status takes seconds in a large repository, and the plugin can't
+        // make it cheaper: that time doesn't count against the call's wall-clock budget.
+        let started = Instant::now();
+        let status = self.host.vcs_status(&root);
+        let waited = started.elapsed();
+        self.deadline += waited;
+        self.call_started += waited;
+        Ok(status
             .map(|s| {
                 s.map(|s| vcs::RepositoryStatus {
                     root: s.root,
@@ -815,9 +820,29 @@ pub(crate) mod indexing_bindings {
     });
 }
 
+/// The optional `service-provider` export.
+pub(crate) mod services_bindings {
+    wasmtime::component::bindgen!({
+        world: "services", path: "../../wit",
+        with: {
+            "openidea:plugin/types": super::bindings::openidea::plugin::types,
+            "openidea:plugin/workspace": super::bindings::openidea::plugin::workspace,
+            "openidea:plugin/editor": super::bindings::openidea::plugin::editor,
+            "openidea:plugin/invocation": super::bindings::openidea::plugin::invocation,
+        },
+    });
+}
+
 pub(crate) mod semantic_bindings {
     wasmtime::component::bindgen!({
         world: "semantic-tokens", path: "../../wit",
+        with: { "openidea:plugin/types": super::bindings::openidea::plugin::types },
+    });
+}
+
+pub(crate) mod hover_bindings {
+    wasmtime::component::bindgen!({
+        world: "hover", path: "../../wit",
         with: { "openidea:plugin/types": super::bindings::openidea::plugin::types },
     });
 }

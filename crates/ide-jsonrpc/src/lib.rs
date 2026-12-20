@@ -54,13 +54,19 @@ pub mod framing {
             let nuls = line.iter().take_while(|&&b| b == 0).count();
             line.drain(..nuls);
             if line.last() != Some(&b'\n') {
+                if !saw_any && header(&line).is_none() {
+                    on_noise(trim_line(&line));
+                    if n as u64 >= MAX_HEADER_LINE {
+                        return match discard_until_newline(reader, line.len()).await? {
+                            true => continue,
+                            false => Ok(None),
+                        };
+                    }
+                    // Output without a final newline, then EOF (`pause` waiting for a key).
+                    return Ok(None);
+                }
                 if n as u64 >= MAX_HEADER_LINE {
                     return Err(Error::new(ErrorKind::InvalidData, "header line too long"));
-                }
-                if !saw_any && header(&line).is_none() {
-                    // Output without a final newline, then EOF (`pause` waiting for a key).
-                    on_noise(trim_line(&line));
-                    return Ok(None);
                 }
                 return Err(Error::new(ErrorKind::UnexpectedEof, "EOF inside message header"));
             }
@@ -101,6 +107,30 @@ pub mod framing {
         let mut body = vec![0u8; len];
         reader.read_exact(&mut body).await?;
         Ok(Some(body))
+    }
+
+    /// Consumes the rest of a long noise line after a `prefix_len`-byte prefix was already reported.
+    async fn discard_until_newline<R: AsyncBufRead + Unpin>(
+        reader: &mut R,
+        prefix_len: usize,
+    ) -> std::io::Result<bool> {
+        let mut chunk = Vec::with_capacity(4096);
+        let mut total = prefix_len;
+        loop {
+            chunk.clear();
+            let budget = MAX_MESSAGE_LEN.saturating_sub(total).min(4096);
+            if budget == 0 {
+                return Err(Error::new(ErrorKind::InvalidData, "noise line too long"));
+            }
+            let n = reader.take(budget as u64).read_until(b'\n', &mut chunk).await?;
+            if n == 0 {
+                return Ok(false);
+            }
+            total += n;
+            if chunk.last() == Some(&b'\n') {
+                return Ok(true);
+            }
+        }
     }
 
     /// `name: value` with a header-like name (a token, no spaces), else `None`.
@@ -223,6 +253,10 @@ pub trait Handler: Send + Sync + 'static {
 
     /// Called once the response to a `method` request is queued: what it sends follows the response.
     fn after_response(&self, _method: &str) {}
+
+    /// Adjusts every message from the peer (responses included) before it is dispatched, e.g.
+    /// to repair values the peer spells more loosely than the types that read them accept.
+    fn normalize_incoming(&self, _message: &mut Value) {}
 }
 
 /// A [`Handler`] that ignores notifications and rejects requests.
@@ -585,9 +619,10 @@ impl Peer {
                 .expect("spawn jsonrpc notification thread");
         }
 
-        // Reader: parses and dispatches; never runs handler code itself.
+        // Reader: parses and dispatches; runs no handler code beyond `normalize_incoming`.
         {
             let inner = inner.clone();
+            let handler = handler.clone();
             tokio::spawn(async move {
                 let mut reader = BufReader::new(reader);
                 let seen_message = AtomicBool::new(false);
@@ -610,7 +645,7 @@ impl Peer {
                     match msg {
                         Ok(Some(body)) => {
                             seen_message.store(true, Ordering::Relaxed);
-                            dispatch(&inner, &notif_tx, &body);
+                            dispatch(&inner, &*handler, &notif_tx, &body);
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -783,15 +818,16 @@ async fn handle_request(inner: Arc<Inner>, handler: Arc<dyn Handler>, id: Value,
     }
 }
 
-fn dispatch(inner: &Arc<Inner>, notif_tx: &std::sync::mpsc::Sender<Incoming>, body: &[u8]) {
+fn dispatch(inner: &Arc<Inner>, handler: &dyn Handler, notif_tx: &std::sync::mpsc::Sender<Incoming>, body: &[u8]) {
     tracing::trace!(target: "ide_jsonrpc::wire", "<-- {}", String::from_utf8_lossy(body));
-    let msg: Value = match serde_json::from_slice(body) {
+    let mut msg: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("jsonrpc: unparsable message: {e}");
             return;
         }
     };
+    handler.normalize_incoming(&mut msg);
     let Value::Object(mut obj) = msg else {
         tracing::warn!("jsonrpc: ignoring non-object message");
         return;

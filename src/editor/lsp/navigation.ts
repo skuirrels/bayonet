@@ -23,6 +23,7 @@ import {
 } from "@codemirror/view";
 import { Channel } from "@tauri-apps/api/core";
 import {
+  call,
   commands,
   isCancelled,
   nextRequestId,
@@ -72,6 +73,7 @@ import {
 import { featureBackoff } from "./availability";
 import { requestHover, showPhpConstructDocumentation } from "./hover";
 import { declarationSummary, renderCode } from "./markdown";
+import { enclosingType } from "@/editor/navigation/lineMarkers";
 import { editorPrefs } from "@/platform/editorSettings";
 import { isVirtualUri, virtualContainer } from "@/platform/virtualDocs";
 import { dispatchMouseShortcut, shortcutLabel } from "@/platform/keymap";
@@ -121,30 +123,79 @@ export function dedupeLocations<T extends Location>(locs: readonly T[]): T[] {
   });
 }
 
-/** Popup items for locations, with a one-line source preview each. */
+/** Last segments of an absolute path, `…`-prefixed (IDEA's Go to File style). */
+function tailPath(path: string, keep = 2): string {
+  const parts = path.split("/");
+  return parts.length <= keep ? path : `…/${parts.slice(-keep).join("/")}`;
+}
+
+/** The `path:line` after a chooser row's name: project-relative, or a `…`-tail outside the project. */
+function chooserWhere(root: string, path: string, line: number): string {
+  if (isVirtualUri(path)) return `${virtualContainer(path)}:${line}`;
+  const p = relativePath(root, path);
+  return `${p === path ? tailPath(p) : p}:${line}`;
+}
+
+/**
+ * The index's container for each server target (exact path+range match), keyed by
+ * target index; misses (fresh edits, excluded folders, outside the project) fall
+ * back to the enclosing-type heuristic. One query per distinct target name; index
+ * symbols carry their container already and are not queried.
+ */
+async function indexContainers(
+  locs: readonly DeclarationTarget[],
+  names: readonly (string | null)[],
+): Promise<Map<number, string>> {
+  const out = new Map<number, string>();
+  const byName = new Map<string, number[]>();
+  locs.forEach((l, i) => {
+    if (l.kind && l.name) return;
+    const name = names[i];
+    if (name) byName.set(name, (byName.get(name) ?? []).concat(i));
+  });
+  await Promise.all(
+    [...byName].map(async ([name, at]) => {
+      try {
+        const matches = await call(commands.findSymbols(name, "all", SYMBOL_LIMIT));
+        for (const i of at) {
+          const l = locs[i]!;
+          const hit = matches.find(
+            (m) =>
+              m.path === l.path && m.range.start.line === l.range.start.line && m.range.start.col === l.range.start.col,
+          );
+          if (hit?.container) out.set(i, hit.container);
+        }
+      } catch {
+        // The index is optional here; the heuristic answers instead.
+      }
+    }),
+  );
+  return out;
+}
+
+const SYMBOL_LIMIT = 500;
+
+/** Popup items for locations: icon + name, the container, and `path:line` (IDEA's chooser rows). */
 export async function locationItems(locs: readonly DeclarationTarget[]): Promise<ListPopupItem[]> {
   const files = await readManyFileLines(locs.map((l) => l.path));
   const root = useProject.getState().project?.root ?? "";
+  const names = locs.map((l) => targetLabel(files.get(l.path)?.[l.range.start.line] ?? "", l.range.start.col));
+  const indexed = await indexContainers(locs, names);
   return locs.map((l, i) => {
-    const where = `${isVirtualUri(l.path) ? virtualContainer(l.path) : relativePath(root, l.path)}:${l.range.start.line + 1}`;
-    const preview = files.get(l.path)?.[l.range.start.line]?.trim();
-    // Index symbols (syntax fallback): "name  container · file:line", like IDEA's chooser.
+    const where = chooserWhere(root, l.path, l.range.start.line + 1);
+    // Index symbols carry their container; server targets take the index's answer or the enclosing type.
     if (l.kind && l.name)
       return {
         id: `${i}`,
         label: l.name,
-        detail: l.container ? `${l.container} · ${where}` : where,
-        preview,
+        detail: [l.container, where].filter(Boolean).join(" · "),
         symbol: l.kind,
         run: () => navigateTo(l),
       };
-    // Server targets: the declared name (speed search matches it), file and line after it.
-    const name = targetLabel(files.get(l.path)?.[l.range.start.line] ?? "", l.range.start.col);
     return {
       id: `${i}`,
-      label: name ?? basename(l.path),
-      detail: name ? `${basename(l.path)} · ${where}` : where,
-      preview,
+      label: names[i] ?? basename(l.path),
+      detail: [indexed.get(i) ?? enclosingType(files.get(l.path), l), where].filter(Boolean).join(" · "),
       icon: fileIconName(basename(l.path), l.path),
       run: () => navigateTo(l),
     };
@@ -175,7 +226,7 @@ function nameAt(view: EditorView, offset: number): string | null {
  * (Java: the project's) while it searches on (the dependencies'), and fills in when it ends.
  * Closing the chooser cancels the search.
  */
-function streamedImplementations(view: EditorView, offset: number, onOpen: () => void) {
+function streamedImplementations(view: EditorView, offset: number, onOpen: () => void, superseded: () => boolean) {
   const name = nameAt(view, offset);
   let current: RequestId | null = null;
   let finished = false;
@@ -189,13 +240,12 @@ function streamedImplementations(view: EditorView, offset: number, onOpen: () =>
       finished = false;
       const channel = new Channel<Location[]>();
       channel.onmessage = (locs) => {
-        if (finished || opened || current !== request || !locs.length) return;
+        if (finished || opened || current !== request || !locs.length || superseded()) return;
         opened = true;
-        onOpen();
         first = dedupeLocations(locs);
         showing = locationItems(first).then((items) => {
           // All of them arrived meanwhile: shown as usual.
-          if (finished) {
+          if (finished || superseded()) {
             opened = false;
             return;
           }
@@ -210,6 +260,7 @@ function streamedImplementations(view: EditorView, offset: number, onOpen: () =>
               if (!finished) void commands.cancelRequest(request).catch(() => {});
             },
           });
+          onOpen();
         });
       };
       return lspRequest(() => commands.lspGotoImplementation(request, doc, pos, channel)).finally(() => {
@@ -223,10 +274,10 @@ function streamedImplementations(view: EditorView, offset: number, onOpen: () =>
     },
     /** Fills the opened chooser with all of them, after those it shows. */
     async complete(locs: readonly DeclarationTarget[]) {
-      if (closed) return;
+      if (closed || superseded()) return;
       const all = dedupeLocations([...first, ...locs]);
       const items = await locationItems(all);
-      if (closed) return;
+      if (closed || superseded()) return;
       updatePopup("list", {
         title: chooserTitle("implementation", name, all.length),
         items,
@@ -252,33 +303,75 @@ const editedAt = new WeakMap<EditorView, number>();
  * version meanwhile (kotlin-language-server: nothing for ~300 ms after typing).
  * An empty answer right after an edit is asked again a few times.
  */
-async function gotoAfterEdits(view: EditorView, request: () => Promise<DeclarationTarget[]>) {
+async function gotoAfterEdits(
+  view: EditorView,
+  request: () => Promise<DeclarationTarget[]>,
+  superseded: () => boolean,
+) {
   for (let attempt = 0; ; attempt++) {
     const locs = await request();
-    if (locs.length || attempt >= 3 || performance.now() - (editedAt.get(view) ?? -Infinity) > 1500) return locs;
+    if (locs.length || attempt >= 3 || superseded() || performance.now() - (editedAt.get(view) ?? -Infinity) > 1500)
+      return locs;
     await new Promise((r) => setTimeout(r, 250));
+    if (superseded()) return [];
   }
 }
 
+/** The latest go-to gesture per editor; an older one answered later must not navigate or show anything. */
+const latestGesture = new WeakMap<EditorView, number>();
+const pendingGestureHints = new WeakMap<EditorView, () => void>();
+let gestures = 0;
+
 export async function gotoTargets(view: EditorView, kind: GotoKind, at?: number) {
-  const offset = at ?? view.state.selection.main.head;
+  const gesture = ++gestures;
+  latestGesture.set(view, gesture);
+  pendingGestureHints.get(view)?.();
+  const source = view.state.doc;
+  const context = docOf(view);
+  const superseded = () =>
+    latestGesture.get(view) !== gesture ||
+    !view.dom.isConnected ||
+    view.state.doc !== source ||
+    docOf(view) !== context;
+  // Until the target or the chooser shows: preparing the chooser's rows (file lines, symbols)
+  // can take as long as the server's answer.
+  const done = showPendingHint(view, tx`Finding navigation target…`);
+  pendingGestureHints.set(view, done);
+  try {
+    await gotoResolved(view, kind, at ?? view.state.selection.main.head, superseded, done);
+  } finally {
+    done();
+    if (pendingGestureHints.get(view) === done) pendingGestureHints.delete(view);
+  }
+}
+
+async function gotoResolved(
+  view: EditorView,
+  kind: GotoKind,
+  offset: number,
+  superseded: () => boolean,
+  done: () => void,
+) {
   if (kind === "definition" || kind === "declaration") {
     const own = contributedAt<ContributedDefinition>(view.state, CONTRIBUTED_DEFINITION, offset);
     if (own?.(view, offset)) return;
     if (showPhpConstructDocumentation(view, offset)) return;
     const before = view.state.doc;
     const plugin = await contributedNavigation(view, offset).catch(() => null);
-    if (view.state.doc !== before) return;
+    if (view.state.doc !== before || superseded()) return;
     if (plugin) {
       if (plugin.targets.length === 1) await navigateTo(plugin.targets[0]!);
-      else
+      else {
+        const items = await locationItems(plugin.targets);
+        if (superseded()) return;
         openPopup({
           kind: "list",
           anchor: caretAnchor(view, offset),
           title: tx`Choose Declaration`,
-          items: await locationItems(plugin.targets),
+          items,
           pin: pinToFind(view.state.sliceDoc(plugin.from, plugin.to), plugin.targets),
         });
+      }
       return;
     }
   }
@@ -291,30 +384,31 @@ export async function gotoTargets(view: EditorView, kind: GotoKind, at?: number)
   let serverDown = false;
   let streamed: ReturnType<typeof streamedImplementations> | null = null;
   try {
-    const done = showPendingHint(view, tx`Finding navigation target…`);
-    const stream = kind === "implementation" ? streamedImplementations(view, offset, done) : null;
+    const stream = kind === "implementation" ? streamedImplementations(view, offset, done, superseded) : null;
     streamed = stream;
     const request = stream ? () => stream.request(doc.doc, pos) : () => requestNavigation(view, offset, kind);
-    try {
-      locs = dedupeLocations(await gotoAfterEdits(view, request));
-    } finally {
-      done();
-    }
+    locs = dedupeLocations(await gotoAfterEdits(view, request, superseded));
   } catch (e) {
     // The chooser shows the first ones: closing it cancelled the search, or the rest failed.
     if (streamed && (await streamed.opened())) {
       await streamed.complete([]);
       return;
     }
+    if (superseded()) return;
     if (isCancelled(e) || !declaration) {
       reportLspError(view, e, true);
       return;
     }
     // Web references and links need no server.
-    if ((await gotoWebReference(view, doc, pos, offset)) || (await followReferenceAt(view, doc, offset))) return;
+    if (
+      (await gotoWebReference(view, doc, pos, offset, superseded)) ||
+      (await followReferenceAt(view, doc, offset, superseded))
+    )
+      return;
     serverDown = isUnavailable(e);
     // Dumb mode: the server is not ready / failing — answer from the syntax tree.
     const fb = await gotoFallback(view, doc, pos);
+    if (superseded()) return;
     if (!fb) {
       reportLspError(view, e, true);
       return;
@@ -326,14 +420,17 @@ export async function gotoTargets(view: EditorView, kind: GotoKind, at?: number)
     await streamed.complete(locs);
     return;
   }
+  if (superseded()) return;
   if (!locs.length) {
     // The server has no definition here: a link (`href`, `#include`, Markdown) or a file path.
     if (
       declaration &&
       !fromSyntax &&
-      ((await gotoWebReference(view, doc, pos, offset)) || (await followReferenceAt(view, doc, offset)))
+      ((await gotoWebReference(view, doc, pos, offset, superseded)) ||
+        (await followReferenceAt(view, doc, offset, superseded)))
     )
       return;
+    if (superseded()) return;
     // The server only checks this file's syntax: say why instead of just "not found".
     const reason = serverDown ? null : outsideProjectReason(doc.path);
     showHint(
@@ -348,7 +445,7 @@ export async function gotoTargets(view: EditorView, kind: GotoKind, at?: number)
   }
   // IDEA: ⌘B on a declaration shows its usages.
   if (kind === "definition" && isSelfTarget(locs, doc.path, pos)) {
-    if (!(await executeAction("find.showUsages"))) showHint(view, "No usages found");
+    if (!(await executeAction("find.showUsages")) && !superseded()) showHint(view, "No usages found");
     return;
   }
   if (locs.length === 1) {
@@ -356,17 +453,20 @@ export async function gotoTargets(view: EditorView, kind: GotoKind, at?: number)
     // After the editor applied the navigation's selection (which dismisses hints).
     if (fromSyntax)
       setTimeout(() => {
+        if (superseded()) return;
         const target = activeEditor()?.view;
         if (target) showHint(target, SYNTAX_NOTE, { timeout: 2500 });
       }, 150);
     return;
   }
   const name = nameAt(view, offset);
+  const items = await locationItems(locs);
+  if (superseded()) return;
   openPopup({
     kind: "list",
     anchor: caretAnchor(view, offset),
     title: chooserTitle(kind, name, locs.length, fromSyntax),
-    items: await locationItems(locs),
+    items,
     pin: pinToFind(name ?? "", locs),
   });
 }
@@ -380,7 +480,13 @@ const WEB_SIGIL: Record<WebReferenceKind, string> = { class: ".", id: "#", ancho
  * `var(--x)` to its declarations (no language server resolves these); false
  * when there is no such reference at `pos`.
  */
-async function gotoWebReference(view: EditorView, doc: EditorDocContext, pos: Pos, offset: number): Promise<boolean> {
+async function gotoWebReference(
+  view: EditorView,
+  doc: EditorDocContext,
+  pos: Pos,
+  offset: number,
+  superseded: () => boolean,
+): Promise<boolean> {
   if (!WEB_LANGUAGES.has(doc.language) || doc.virtual) return false;
   let found;
   try {
@@ -390,25 +496,35 @@ async function gotoWebReference(view: EditorView, doc: EditorDocContext, pos: Po
     console.debug("[web] goto", e);
     return false;
   }
+  if (superseded()) return true;
   if (!found) return false;
   const { reference, targets } = found;
   const label = `${WEB_SIGIL[reference.kind]}${reference.name}`;
   if (!targets.length) showHint(view, `Cannot find declaration of '${label}'`);
   else if (targets.length === 1) await navigateTo(targets[0]!);
-  else
+  else {
+    const items = await locationItems(targets);
+    if (superseded()) return true;
     openPopup({
       kind: "list",
       anchor: caretAnchor(view, offset),
       title: tx`Choose Declaration of '${label}' (${targets.length} found)`,
-      items: await locationItems(targets),
+      items,
       pin: pinToFind(label, targets),
     });
+  }
   return true;
 }
 
 /** Follows the link, URL or file path at `offset`; false when there is none. */
-async function followReferenceAt(view: EditorView, doc: EditorDocContext, offset: number): Promise<boolean> {
+async function followReferenceAt(
+  view: EditorView,
+  doc: EditorDocContext,
+  offset: number,
+  superseded: () => boolean,
+): Promise<boolean> {
   const ref = await referenceAt(view, doc, offset);
+  if (superseded()) return true;
   if (!ref) return false;
   try {
     if (ref.kind === "file" && ref.path === doc.path && ref.fragment) {
@@ -421,7 +537,7 @@ async function followReferenceAt(view: EditorView, doc: EditorDocContext, offset
     }
     await followReference(ref);
   } catch (e) {
-    showHint(view, e instanceof Error ? e.message : String(e), { tone: "error" });
+    if (!superseded()) showHint(view, e instanceof Error ? e.message : String(e), { tone: "error" });
   }
   return true;
 }

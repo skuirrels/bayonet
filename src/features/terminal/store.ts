@@ -8,6 +8,7 @@ import { setContext } from "@/platform/context";
 import { t } from "@/platform/i18n";
 import { basename } from "@/platform/project";
 import { workflowSettings } from "@/platform/workflowSettings";
+import { toolWindowService } from "@/workbench/contributions";
 import { confirm } from "@/workbench/messages";
 import { readStored, writeStored, type StoredTerminals } from "./persist";
 import { TerminalSession, type SessionOptions, type SessionSnapshot } from "./session";
@@ -96,7 +97,15 @@ function createSession(cwd: string, command?: SessionOptions["command"], fallbac
     },
     onExit: (k) => {
       const tab = tabOfSession(k);
-      if (tab && workflowSettings().terminal.closeOnExit) closeTab(tab.id);
+      if (!tab || !workflowSettings().terminal.closeOnExit) return;
+      // A session ending on its own only takes the caret back when the terminal had it: a
+      // background shell exiting must not pull focus out of the editor.
+      const focus = document.activeElement;
+      const hadFocus = !!focus && [...sessions.values()].some((s) => s.host?.contains(focus));
+      closeTab(tab.id);
+      if (useTerminals.getState().tabs.length === 0) toolWindowService().hide("terminal");
+      // Wait for the surviving pane to re-mount before giving xterm the caret.
+      else if (hadFocus) requestAnimationFrame(() => activeSession()?.focus());
     },
   });
   sessions.set(key, session);
@@ -105,7 +114,12 @@ function createSession(cwd: string, command?: SessionOptions["command"], fallbac
 }
 
 function disposeSession(key: string) {
-  sessions.get(key)?.dispose();
+  const session = sessions.get(key);
+  const focus = document.activeElement;
+  // Removing the focused pane fires no blur, so `terminalFocus` would stay set (⌘T would keep
+  // opening terminal tabs). Another pane taking the caret sets it again.
+  if (focus && session?.host?.contains(focus)) publishFocus(false);
+  session?.dispose();
   sessions.delete(key);
   useTerminals.setState((s) => {
     const next = { ...s.sessions };

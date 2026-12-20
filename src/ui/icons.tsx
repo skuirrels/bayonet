@@ -134,9 +134,13 @@ const ICONS = {
   "file-gdscript": "openidea/fileTypes/gdscript",
   "file-godot": "openidea/fileTypes/godot",
   "file-gdshader": "openidea/fileTypes/gdshader",
+  "file-asm": "openidea/fileTypes/asm",
+  "file-wgsl": "openidea/fileTypes/wgsl",
   "file-asciidoc": "openidea/fileTypes/asciidoc",
   "file-d": "openidea/fileTypes/d",
-  "file-dart": "openidea/fileTypes/dart",
+  "file-prisma": "openidea/fileTypes/prisma",
+  "file-slint": "openidea/fileTypes/slint",
+  "file-dart": "fileTypes/dart",
   "file-elixir": "openidea/fileTypes/elixir",
   "file-erlang": "openidea/fileTypes/erlang",
   "file-haskell": "openidea/fileTypes/haskell",
@@ -201,12 +205,14 @@ const ICONS = {
   "agent-auggie": "openidea/agents/auggie",
   "agent-kiro": "openidea/agents/kiro",
   "agent-vibe": "openidea/agents/vibe",
+  "agent-omp": "openidea/agents/omp",
   "toolwindow-maven": "toolwindows/maven",
   "toolwindow-gradle": "toolwindows/gradle",
   "toolwindow-build": "toolwindows/build",
   // General UI
   "chevron-right": "general/chevronRight",
   "chevron-down": "general/chevronDown",
+  "toolbar-expand": "general/chevronDownLarge",
   "chevron-up": "general/chevronUp",
   "chevron-left": "general/chevronLeft",
   close: "general/close",
@@ -278,6 +284,7 @@ const ICONS = {
   "arrow-right": "general/right",
   "arrow-up": "general/up",
   "arrow-down": "general/down",
+  "scroll-to-end": "general/scrollDown",
   undo: "general/undo",
   redo: "general/redo",
   sun: "meetNewUi/lightTheme",
@@ -425,6 +432,7 @@ const ICONS = {
   "git-pull": "vcs/update",
   "git-push": "vcs/push",
   "git-fetch": "vcs/fetch",
+  "git-merge": "vcs/merge",
   // Branch widget incoming / outgoing markers (dvcs-impl `icons/new`).
   "vcs-incoming": "vcs/changesUpdate@12x12",
   "vcs-outgoing": "vcs/changesPush@12x12",
@@ -578,21 +586,26 @@ function iconPath(name: string): string | undefined {
 const EXTERNAL_PREFIX = "ext:";
 const EXTERNAL = new Map<string, string>();
 
+function forget(name: string) {
+  for (const size of ["16", "20"]) {
+    prepared.delete(`${name}|${size}`);
+    prepared.delete(`${name}|${size}|on-fill`);
+  }
+}
+
 /** Registers icons by name (`ext:…`); the returned function removes them. */
 export function registerExternalIcons(icons: ReadonlyArray<readonly [name: string, svg: string]>): () => void {
   const names: string[] = [];
   for (const [name, svg] of icons) {
     if (!name.startsWith(EXTERNAL_PREFIX)) continue;
     EXTERNAL.set(name, svg);
-    prepared.delete(`${name}|16`);
-    prepared.delete(`${name}|20`);
+    forget(name);
     names.push(name);
   }
   return () => {
     for (const name of names) {
       EXTERNAL.delete(name);
-      prepared.delete(`${name}|16`);
-      prepared.delete(`${name}|20`);
+      forget(name);
     }
   };
 }
@@ -694,6 +707,25 @@ function build(lightSrc: string, darkSrc: string | undefined, keepColours: boole
   return { viewBox, html, mono: false };
 }
 
+/**
+ * Drawn in the button's foreground on a solid status fill (the running Run widget's Rerun and
+ * Stop): an icon theme may restyle their shape, but its colours would vanish on the fill.
+ */
+const ON_FILL = new Set<string>(["rerun-filled", "restart-debug-filled", "stop-filled"]);
+
+function prepareFor(name: string, path: string, large: boolean): Prepared | null {
+  const p = prepare(path, large);
+  if (!p || p.mono || !ON_FILL.has(name) || !EXTERNAL.has(path)) return p;
+  const key = `${path}|${large ? 20 : 16}|on-fill`;
+  let out = prepared.get(key);
+  if (out === undefined) {
+    const html = p.html.replace(COLOR_RE, "currentColor");
+    out = { viewBox: p.viewBox, html, hasIds: p.hasIds, mono: true };
+    prepared.set(key, out);
+  }
+  return out;
+}
+
 function prepare(path: string, large: boolean): Prepared | null {
   const key = `${path}|${large ? 20 : 16}`;
   let out = prepared.get(key);
@@ -715,8 +747,19 @@ const withIds = (p: Prepared, prefix: string) => (p.hasIds ? p.html.replace(/__I
 
 // ---------------------------------------------------------------------------
 
+/** Largest `data:` image accepted as an icon (an avatar or a status badge a plugin fetched). */
+const MAX_IMAGE_ICON = 64 * 1024;
+
+/** A small raster image given as a `data:` URI (PNG, JPEG, GIF, WebP), shown in place of an icon. */
+function isImageIcon(name: string): boolean {
+  return name.length <= MAX_IMAGE_ICON && /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+=*$/.test(name);
+}
+
 export interface IconProps {
-  /** Icon name; unknown names render the generic file icon. `symbol-<kind>` renders a symbol node icon. */
+  /**
+   * Icon name; unknown names render the generic file icon. `symbol-<kind>` renders a symbol node icon,
+   * and a raster `data:` image URI (see `isImageIcon`) renders that image.
+   */
   name: IconName | (string & {});
   size?: number;
   className?: string;
@@ -725,11 +768,30 @@ export interface IconProps {
   label?: string;
 }
 
-export function Icon({ name, size = 16, className, style, label }: IconProps) {
+export function Icon(props: IconProps) {
+  return isImageIcon(props.name) ? <ImageIcon {...props} /> : <SvgIcon {...props} />;
+}
+
+function ImageIcon({ name, size = 16, className, style, label }: IconProps) {
+  return (
+    <img
+      className={clsx(styles.icon, styles.image, className)}
+      style={style}
+      src={name}
+      width={size}
+      height={size}
+      alt={label ?? ""}
+      aria-hidden={label ? undefined : true}
+      draggable={false}
+    />
+  );
+}
+
+function SvgIcon({ name, size = 16, className, style, label }: IconProps) {
   useFileIconRevision();
   const uid = useId();
   const path = iconPath(name);
-  const p = (path && prepare(path, size >= 18)) || prepare(ICONS.file, size >= 18) || EMPTY;
+  const p = (path && prepareFor(name, path, size >= 18)) || prepare(ICONS.file, size >= 18) || EMPTY;
   const html = useMemo(() => withIds(p, `i${uid.replace(/[^a-zA-Z0-9_-]/g, "")}-`), [p, uid]);
   if (!path && name.startsWith("symbol-")) {
     return <SymbolBadge kind={name.slice(7)} className={className} style={style} />;
@@ -760,7 +822,7 @@ export function iconMarkup(name: string, size = 16, className?: string): string 
 
 function markupAs(name: string, shown: string, size: number, className?: string): string | null {
   const path = iconPath(name);
-  const p = path && prepare(path, size >= 18);
+  const p = path && prepareFor(name, path, size >= 18);
   if (!p) return null;
   const cls = clsx(styles.icon, p.mono && styles.mono, className);
   const html = withIds(p, `m${++markupSeq}-`);
@@ -953,7 +1015,8 @@ const EXT_ICONS = table({
   "file-svelte": "svelte",
   "file-jsp": "jsp jspx jspf jsph tag tagf tagx",
   "file-astro": "astro",
-  "file-json": "json jsonc json5 jsonl ndjson geojson topojson webmanifest har avsc code-workspace code-snippets map",
+  "file-json":
+    "json jsonc json5 jsonl ndjson geojson topojson webmanifest har avsc code-workspace code-snippets map uproject uplugin",
   "file-md": "md mdx markdown mdown mkd mkdn mdwn ronn workbook",
   "file-rst": "rst",
   "file-yaml": "yaml yml",
@@ -997,7 +1060,7 @@ const EXT_ICONS = table({
   "file-perl": "pl pm pod psgi cgi",
   "file-c": "c",
   "file-h": "h hpp hh hxx h++",
-  "file-cpp": "cpp cc cxx c++ ipp tpp inl ixx cppm",
+  "file-cpp": "cpp cc cxx c++ ipp tpp inl ixx cppm ino",
   "file-objc": "m",
   "file-objcpp": "mm",
   "file-csharp": "cs csx",
@@ -1012,8 +1075,12 @@ const EXT_ICONS = table({
   "file-gdscript": "gd",
   "file-godot": "tscn tres godot import",
   "file-gdshader": "gdshader gdshaderinc",
+  "file-asm": "asm s",
+  "file-wgsl": "wgsl wesl",
   "file-asciidoc": "adoc asciidoc",
   "file-d": "d di",
+  "file-prisma": "prisma",
+  "file-slint": "slint",
   "file-dart": "dart",
   "file-elixir": "ex exs",
   "file-erlang": "erl hrl escript app.src",

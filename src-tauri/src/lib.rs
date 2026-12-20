@@ -18,6 +18,8 @@ mod logging;
 mod macos;
 mod menu;
 mod plugin_web;
+#[cfg(target_os = "macos")]
+mod relaunch;
 mod remote_dev;
 mod remote_wsl;
 
@@ -196,8 +198,13 @@ pub fn run() {
         Ok(())
     })
     .on_window_event(|window, event| match event {
-        #[cfg(target_os = "linux")]
-        tauri::WindowEvent::CloseRequested { .. } => linux_window_state::save_before_close(window.app_handle()),
+        tauri::WindowEvent::CloseRequested { .. } => {
+            #[cfg(target_os = "linux")]
+            linux_window_state::save_before_close(window.app_handle());
+            if let Some(w) = window.try_state::<WindowsState>() {
+                w.close_requested(window.label());
+            }
+        }
         tauri::WindowEvent::Focused(true) => {
             application_focus::changed(window.app_handle(), true);
             if let Some(w) = window.try_state::<WindowsState>() {
@@ -209,6 +216,8 @@ pub fn run() {
             window_groups::frame_changed(window.app_handle(), window.label());
         }
         tauri::WindowEvent::Destroyed => {
+            #[cfg(target_os = "macos")]
+            titlebar::forget(window);
             if windows::auxiliary_parent(window.label()).is_none() {
                 window_groups::destroyed(window.app_handle(), window.label());
                 windows::close_auxiliary_windows(window.app_handle(), window.label());
@@ -248,6 +257,9 @@ pub fn run() {
             }
             // Cleanup must finish before update/restart replaces this process.
             if app.try_state::<WindowsState>().is_some_and(|w| w.restart_requested()) {
+                #[cfg(target_os = "macos")]
+                relaunch::restart(&app.env());
+                #[cfg(not(target_os = "macos"))]
                 tauri::process::restart(&app.env());
             }
         }
@@ -265,7 +277,10 @@ fn window_state_flags() -> tauri_plugin_window_state::StateFlags {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED | StateFlags::FULLSCREEN
+        // No FULLSCREEN on macOS: state is kept per window label, and `project-N` labels are reused
+        // by other projects, so a stale flag put later windows into full screen, each claiming a
+        // Space, some while still hidden and blank. A full-screen window comes back maximized.
+        StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED
     }
 }
 

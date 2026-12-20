@@ -19,7 +19,12 @@ export interface JvmTarget {
   spring?: boolean;
   /** Java 25 instance `main` (JEP 512): a subclass cannot inherit it on older JDKs. */
   instance?: boolean;
+  /** Java 25 compact source file: a top-level `main` of the file's implicit class (JEP 512). */
+  compact?: boolean;
 }
+
+const BOOT_ANNOTATIONS = ["SpringBootApplication", "SpringCloudApplication"];
+const isBootApplication = (annotations: readonly string[]) => annotations.some((a) => BOOT_ANNOTATIONS.includes(a));
 
 /** A class with `extends X` and no `main` of its own: it may inherit one. */
 export interface JvmMainCandidate {
@@ -78,7 +83,7 @@ export function stripCommentsAndStrings(src: string): string {
 
 function tokenize(code: string): Token[] {
   const tokens: Token[] = [];
-  const re = /`[^`\n]+`|[A-Za-z_$][\w$]*|\d[\w.]*|\S/g;
+  const re = /`[^`\n]+`|[\p{ID_Start}$_][\p{ID_Continue}$]*|\d[\w.]*|\S/gu;
   const lines = code.split("\n");
   for (let line = 0; line < lines.length; line++) {
     re.lastIndex = 0;
@@ -95,7 +100,7 @@ const TYPE_KEYWORDS = new Set(["class", "interface", "enum", "record", "object"]
 const NOT_TYPES = new Set(["new", "return", "throw", "else", "case", "assert", "yield", "await", "this", "super"]);
 const KOTLIN_DECL = /^(fun|val|var|class|object|interface|enum|data|sealed|abstract|open|private|public|internal|@)$/;
 const MEMBER_END = new Set([";", "{", "}", ")"]);
-const isIdent = (t: string | undefined) => !!t && /^[A-Za-z_$`]/.test(t);
+const isIdent = (t: string | undefined) => !!t && /^[\p{ID_Start}$_`]/u.test(t);
 const unquote = (t: string) => t.replace(/^`|`$/g, "");
 
 interface ClassFrame {
@@ -196,7 +201,7 @@ function scan(src: string, relPath: string, kotlin: boolean) {
             col: frame.inheritsFrom.col,
             className: qualify(binaryName([...classes, frame])),
             base: frame.inheritsFrom.base,
-            spring: frame.annotations.includes("SpringBootApplication") || undefined,
+            spring: isBootApplication(frame.annotations) || undefined,
           });
         classes.push(frame);
         pendingClass = null;
@@ -290,7 +295,7 @@ function scan(src: string, relPath: string, kotlin: boolean) {
               line: tokens[i]!.line,
               kind: "main",
               className: qualify(binaryName(launch)),
-              spring: cls.annotations.includes("SpringBootApplication") || undefined,
+              spring: isBootApplication(cls.annotations) || undefined,
             });
           }
         }
@@ -298,7 +303,7 @@ function scan(src: string, relPath: string, kotlin: boolean) {
         const isStatic = modifiers.includes("static");
         // Java 25 instance main methods (JEP 512) need no `static` / arguments.
         if (isStatic || owner.kind === "class" || owner.kind === "record") {
-          const spring = classes.some((c) => c.annotations.includes("SpringBootApplication"));
+          const spring = classes.some((c) => isBootApplication(c.annotations));
           out.push({
             line: tokens[i]!.line,
             kind: "main",
@@ -307,6 +312,16 @@ function scan(src: string, relPath: string, kotlin: boolean) {
             instance: !isStatic || undefined,
           });
         }
+      } else if (!kotlin && !owner && prev === "void" && stringArgs) {
+        // Compact source file: the implicit class is named after the file, in the unnamed package.
+        const stem = (relPath.split("/").pop() ?? relPath).replace(/\.java$/, "");
+        out.push({
+          line: tokens[i]!.line,
+          kind: "main",
+          className: stem,
+          instance: !modifiers.includes("static") || undefined,
+          compact: true,
+        });
       }
     }
     annotations = [];

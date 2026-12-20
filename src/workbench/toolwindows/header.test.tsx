@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Tabs } from "@/ui";
 import { registerToolWindow } from "../contributions";
-import { isToolWindowVisible, resetToolWindowLayout, showToolWindow } from "./store";
+import { isToolWindowVisible, resetToolWindowLayout, showToolWindow, useToolWindowLayout } from "./store";
 import { ToolWindowLayout } from "./ToolWindows";
 
 const Empty = () => null;
@@ -56,6 +56,28 @@ it("middle click on the header title hides the tool window", () => {
   expect(isToolWindowVisible("run")).toBe(false);
 });
 
+it("shift-click on the header hides the tool window, as IDEA does", () => {
+  showToolWindow("run");
+  render(<ToolWindowLayout editor={null} />);
+  expect(isToolWindowVisible("run")).toBe(true);
+  fireEvent.mouseDown(header("run"), { button: 0, shiftKey: true });
+  expect(isToolWindowVisible("run")).toBe(false);
+});
+
+it("a plain left click on the header leaves the tool window open", () => {
+  showToolWindow("run");
+  render(<ToolWindowLayout editor={null} />);
+  fireEvent.mouseDown(header("run"), { button: 0 });
+  expect(isToolWindowVisible("run")).toBe(true);
+});
+
+it("shift-click on a header button leaves the tool window open", () => {
+  showToolWindow("run");
+  render(<ToolWindowLayout editor={null} />);
+  fireEvent.mouseDown(screen.getByRole("button", { name: "Hide" }), { button: 0, shiftKey: true });
+  expect(isToolWindowVisible("run")).toBe(true);
+});
+
 it("middle click on a header button leaves the tool window open", () => {
   showToolWindow("run");
   render(<ToolWindowLayout editor={null} />);
@@ -69,4 +91,19 @@ it("middle click on a header content tab closes the tab, not the window", () => 
   fireEvent.mouseDown(screen.getByRole("tab", { name: "File" }), { button: 1 });
   expect(closeContentTab).toHaveBeenCalledWith("file");
   expect(isToolWindowVisible("problems")).toBe(true);
+});
+
+it("header double click hides the editor and restores its previous size", () => {
+  showToolWindow("run");
+  render(<ToolWindowLayout editor={<input aria-label="Editor" />} />);
+  const editor = screen.getByRole("textbox", { name: "Editor" });
+  const sizes = useToolWindowLayout.getState().sizes;
+  editor.focus();
+  fireEvent.doubleClick(header("run"));
+  expect(editor).not.toBeVisible();
+  expect(editor).not.toHaveFocus();
+  expect(useToolWindowLayout.getState().focusRequest?.id).toBe("run");
+  fireEvent.doubleClick(header("run"));
+  expect(editor).toBeVisible();
+  expect(useToolWindowLayout.getState().sizes).toEqual(sizes);
 });

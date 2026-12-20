@@ -29,8 +29,10 @@ const READY_TIMEOUT: Duration = Duration::from_secs(240);
 /// an editor request; the user can always cancel the launch waiting on it.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long to retry while the project is still being imported.
-const IMPORT_WAIT: Duration = Duration::from_secs(90);
+/// How long to retry while the project is still being imported. The first import of a large
+/// multi-module Maven project takes minutes, and m2e only registers the aggregator project at
+/// the very end, so this must cover it rather than a few seconds.
+const IMPORT_WAIT: Duration = Duration::from_secs(240);
 /// Compile errors listed with a launch; the rest are only counted.
 const MAX_LAUNCH_ERRORS: usize = 10;
 /// Build markers can be published just after `java/buildWorkspace` answers.
@@ -234,6 +236,133 @@ pub fn compile_errors(
     (errors, count)
 }
 
+fn launch_path(path: &Path) -> PathBuf {
+    // Resolve existing ancestors too: diagnostics may name a file that was just deleted.
+    let resolved = path.ancestors().find_map(|ancestor| {
+        dunce::canonicalize(ancestor).ok().map(|root| root.join(path.strip_prefix(ancestor).unwrap()))
+    });
+    let mut path = resolved.as_deref().unwrap_or(path).to_string_lossy().replace('\\', "/");
+    if path.as_bytes().get(1) == Some(&b':') {
+        path[..1].make_ascii_lowercase();
+    }
+    PathBuf::from(path)
+}
+
+/// The runtime classpath identifies the launched module's dependencies: a directory
+/// filter alone either drops their errors or includes unrelated reactor modules.
+struct LaunchScope {
+    module: PathBuf,
+    /// None means the dependency scope could not be resolved; retain all errors.
+    roots: Option<Vec<PathBuf>>,
+    test: bool,
+}
+
+impl LaunchScope {
+    fn new(module: &Path, test: bool, cp: Option<&JavaClasspath>) -> Self {
+        let started = Instant::now();
+        let module = launch_path(module);
+        let roots = cp.and_then(|cp| {
+            let mut roots = vec![module.clone()];
+            let mut has_output = false;
+            let mut projects = std::collections::HashMap::<PathBuf, Option<PathBuf>>::new();
+            for entry in cp.class_paths.iter().chain(&cp.module_paths) {
+                let path = project_path(entry).unwrap_or_else(|| PathBuf::from(entry));
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jar") || ext.eq_ignore_ascii_case("zip"))
+                {
+                    continue;
+                }
+                let path = launch_path(&path);
+                let root = path
+                    .ancestors()
+                    .find_map(|ancestor| {
+                        let relative = path.strip_prefix(ancestor).ok()?;
+                        let output = match ancestor.file_name()?.to_str()? {
+                            "target" => relative == Path::new("classes") || relative == Path::new("test-classes"),
+                            "build" => relative.starts_with("classes") || relative.starts_with("resources"),
+                            _ => false,
+                        };
+                        output.then(|| ancestor.parent().map(Path::to_path_buf)).flatten()
+                    })
+                    .or_else(|| {
+                        let mut visited = Vec::new();
+                        let mut project = None;
+                        for ancestor in path.ancestors() {
+                            if let Some(cached) = projects.get(ancestor) {
+                                project = cached.clone();
+                                break;
+                            }
+                            visited.push(ancestor.to_path_buf());
+                            if ["pom.xml", "build.gradle", "build.gradle.kts", ".project"]
+                                .iter()
+                                .any(|name| ancestor.join(name).is_file())
+                            {
+                                project = Some(ancestor.to_path_buf());
+                                break;
+                            }
+                        }
+                        for ancestor in visited {
+                            projects.insert(ancestor, project.clone());
+                        }
+                        project
+                    })?;
+                has_output = true;
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+            has_output.then_some(roots)
+        });
+        tracing::debug!(
+            elapsed_us = started.elapsed().as_micros(),
+            scoped = roots.is_some(),
+            "Java launch diagnostic scope"
+        );
+        Self { module, roots, test }
+    }
+
+    fn includes(&self, path: &Path) -> bool {
+        let Some(roots) = &self.roots else { return true };
+        let path = launch_path(path);
+        let Some(root) =
+            roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count())
+        else {
+            return false;
+        };
+        let relative = path.strip_prefix(root).unwrap();
+        let parts: Vec<_> = relative.components().collect();
+        let test_source = parts.windows(2).any(|pair| pair[0].as_os_str() == "src" && pair[1].as_os_str() == "test");
+        !test_source || (self.test && *root == self.module)
+    }
+}
+
+/// m2e can run package-phase mojos such as `dependency:copy-dependencies` during
+/// `java/buildWorkspace`. In an incremental IDE build the reactor jars are not
+/// packaged, so the plugin fails with MDEP-187 (copy) or MDEP-98 (unpack). That is
+/// not a Java compile error, and a main-class launch does not need the copied jars.
+/// Debug uses this workspace build (so java-debug can HotSwap the classes jdtls
+/// compiled); Run uses the IDE's Java build and never hits the mojo. Ignoring the
+/// marker keeps the two consistent when the Java sources compiled.
+fn is_reactor_packaging_mojo_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("has not been packaged yet") && lower.contains("executed after packaging")
+}
+
+/// JDTLS reports all imported projects; report errors for the launch and its dependencies.
+fn launch_compile_errors(
+    scope: &LaunchScope,
+    diagnostics: Vec<(PathBuf, lsp_types::Diagnostic)>,
+) -> (Vec<JavaCompileError>, u32) {
+    compile_errors(
+        diagnostics
+            .into_iter()
+            .filter(|(path, d)| scope.includes(path) && !is_reactor_packaging_mojo_error(&d.message))
+            .collect(),
+        MAX_LAUNCH_ERRORS,
+    )
+}
+
 /// `java.project.getClasspaths` result.
 pub fn parse_classpaths(v: &Value) -> JavaClasspath {
     let strings = |key: &str| -> Vec<String> {
@@ -252,9 +381,23 @@ pub fn parse_classpaths(v: &Value) -> JavaClasspath {
     }
 }
 
-/// `vscode.java.startDebugSession` answers the port as a number (or numeric string).
-pub fn parse_port(v: &Value) -> Option<u16> {
-    v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).and_then(|p| u16::try_from(p).ok())
+/// `vscode.java.startDebugSession` answers the port as a number (or numeric string); asked for
+/// protocol version 2, java-debug 0.60.1+ answers `{port, authToken}` instead, and a connection
+/// must present that token before its first message ([`java_debug_auth_preamble`]).
+pub fn parse_debug_server(v: &Value) -> Option<(u16, Option<String>)> {
+    let port = |v: &Value| {
+        v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).and_then(|p| u16::try_from(p).ok())
+    };
+    let Some(server) = v.as_object() else { return port(v).map(|p| (p, None)) };
+    let token = server.get("authToken").and_then(Value::as_str);
+    // java-debug's tokens are short and alphanumeric; anything else would break the framing.
+    let valid = |t: &&str| (1..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    Some((port(server.get("port")?)?, Some(token.filter(valid)?.to_owned())))
+}
+
+/// What a connection to java-debug's DAP server sends first when the server handed out `token`.
+pub fn java_debug_auth_preamble(token: &str) -> String {
+    format!("JavaDebug-Auth: {token}\r\n\r\n")
 }
 
 /// `java.project.getSettings` → the project's VM install location, if any.
@@ -269,6 +412,9 @@ fn not_imported(e: &IdeError) -> bool {
         || m.contains("not a java project")
         || m.contains("no project")
         || m.contains("cannot find")
+        // `java.project.getClasspaths` fails this way while m2e is still importing: the temporary
+        // launch configuration names a Maven project the Eclipse workspace has not registered yet.
+        || m.contains("references non-existing project")
 }
 
 /// The java-debug bundle is not loaded into jdtls.
@@ -623,12 +769,6 @@ impl LspManager {
         if build == Some(JavaBuildStatus::Cancelled) {
             return Err(IdeError::cancelled());
         }
-        let (errors, error_count) = match build {
-            Some(JavaBuildStatus::WithErrors | JavaBuildStatus::Failed) => {
-                cancellable_wait(cancel, self.java_compile_errors(module)).await?
-            }
-            _ => (Vec::new(), 0),
-        };
         let (cp, java_home) = {
             let (server, _) = self.jdtls(module, cancel).await?;
             let _lock = if build_lock_held {
@@ -636,7 +776,15 @@ impl LspManager {
             } else {
                 Some(cancellable_wait(cancel, server.java_build_lock.lock()).await?)
             };
-            let cp = self.java_classpath(module, test, cancel).await?;
+            let cp = match self.java_classpath(module, test, cancel).await {
+                Ok(cp) => Some(cp),
+                Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
+                Err(e) if matches!(build, Some(JavaBuildStatus::WithErrors | JavaBuildStatus::Failed)) => {
+                    tracing::debug!("java.project.getClasspaths: {e}; retaining all compile errors");
+                    None
+                }
+                Err(e) => return Err(e),
+            };
             let java_home = match self.java_vm_location(module, cancel).await {
                 Ok(home) => home,
                 Err(e) if e.kind == ErrorKind::Cancelled => return Err(e),
@@ -647,6 +795,25 @@ impl LspManager {
             };
             (cp, java_home)
         };
+        let (errors, error_count, scoped) = match build {
+            Some(JavaBuildStatus::WithErrors | JavaBuildStatus::Failed) => {
+                let scope_module = module.to_path_buf();
+                let cp = cp.clone();
+                let scope = tokio::task::spawn_blocking(move || LaunchScope::new(&scope_module, test, cp.as_ref()))
+                    .await
+                    .map_err(|e| IdeError::internal(e.to_string()))?;
+                let scoped = scope.roots.is_some();
+                let (errors, count) = cancellable_wait(cancel, self.java_compile_errors(module, scope)).await??;
+                (errors, count, scoped)
+            }
+            _ => (Vec::new(), 0, false),
+        };
+        let build = if build == Some(JavaBuildStatus::WithErrors) && error_count == 0 && scoped {
+            Some(JavaBuildStatus::Succeeded)
+        } else {
+            build
+        };
+        let cp = cp.unwrap_or_default();
         Ok(JavaLaunchInfo {
             build,
             project_root: cp.project_root,
@@ -662,16 +829,20 @@ impl LspManager {
         })
     }
 
-    /// Compile errors jdtls reports for its workspace (all modules it imported).
-    async fn java_compile_errors(&self, module: &Path) -> (Vec<JavaCompileError>, u32) {
-        let Ok((server, _)) = self.jdtls(module, &CancellationToken::new()).await else { return (Vec::new(), 0) };
-        let collect = || compile_errors(server.diagnostics_snapshot(), MAX_LAUNCH_ERRORS);
-        let found = collect();
-        if found.1 > 0 {
-            return found;
-        }
-        let _ = tokio::time::timeout(ERRORS_WAIT, server.published_notify.notified()).await;
-        collect()
+    /// Wait for late build markers only when no error diagnostics have arrived yet.
+    async fn java_compile_errors(&self, module: &Path, scope: LaunchScope) -> IdeResult<(Vec<JavaCompileError>, u32)> {
+        let (server, _) = self.jdtls(module, &CancellationToken::new()).await?;
+        let diagnostics = server.diagnostics_snapshot();
+        let has_errors = diagnostics.iter().any(|(_, d)| d.severity == Some(lsp_types::DiagnosticSeverity::ERROR));
+        let diagnostics = if has_errors {
+            diagnostics
+        } else {
+            let _ = tokio::time::timeout(ERRORS_WAIT, server.published_notify.notified()).await;
+            server.diagnostics_snapshot()
+        };
+        tokio::task::spawn_blocking(move || launch_compile_errors(&scope, diagnostics))
+            .await
+            .map_err(|e| IdeError::internal(e.to_string()))
     }
 
     /// Resolve a disk/archive class to project source or the server's binary document.
@@ -729,7 +900,9 @@ impl LspManager {
 
     /// Starts (or reuses) java-debug's DAP server inside jdtls and returns its port.
     pub async fn java_debug_server(&self, path: &Path) -> IdeResult<u16> {
-        let v = self.jdtls_command(path, "vscode.java.startDebugSession", Vec::new()).await.map_err(|e| {
+        // Version 2 hands out a session token; older java-debug ignores the argument.
+        let args = vec![json!(json!({ "protocolVersion": 2 }).to_string())];
+        let v = self.jdtls_command(path, "vscode.java.startDebugSession", args).await.map_err(|e| {
             if missing_bundle(&e) {
                 IdeError::unavailable("the Java debugger (java-debug) is not loaded into jdtls")
             } else {
@@ -747,7 +920,19 @@ impl LspManager {
         {
             tracing::debug!("vscode.java.updateDebugSettings: {e}");
         }
-        parse_port(&v).ok_or_else(|| IdeError::new(ErrorKind::Protocol, format!("unexpected debug server port: {v}")))
+        let (port, token) = parse_debug_server(&v)
+            .ok_or_else(|| IdeError::new(ErrorKind::Protocol, format!("unexpected debug server port: {v}")))?;
+        let mut tokens = self.java_debug_tokens.lock();
+        match token {
+            Some(token) => tokens.insert(port, token),
+            None => tokens.remove(&port),
+        };
+        Ok(port)
+    }
+
+    /// The token a connection to java-debug's DAP server on `port` presents first (0.60.1+).
+    pub fn java_debug_server_token(&self, port: u16) -> Option<String> {
+        self.java_debug_tokens.lock().get(&port).cloned()
     }
 }
 
@@ -875,15 +1060,22 @@ mod tests {
         std::fs::write(&file, format!("{}=warning\n{}=ignore\nother=error\n", ACCESS_OPTIONS[0], ACCESS_OPTIONS[1]))
             .unwrap();
         let mut cfg: ide_language::LanguageServerConfig = toml::from_str("name = 'jdtls'\ncommand = 'jdtls'").unwrap();
-        cfg.initialization_options = Some(
-            toml::Value::try_from(json!({"settings": {"java": {"settings": {"url": file.to_string_lossy()}}}}))
-                .unwrap(),
-        );
+        let with_url = |cfg: &mut ide_language::LanguageServerConfig, url: String| {
+            cfg.initialization_options =
+                Some(toml::Value::try_from(json!({"settings": {"java": {"settings": {"url": url}}}})).unwrap());
+        };
+        with_url(&mut cfg, crate::uri::path_to_uri_string(&file));
         assert_eq!(compiler_defaults(&cfg), json!({}));
         for prefix in ["", "--jvm-arg="] {
             cfg.args = vec![format!("{prefix}-Djava.import.generatesMetadataFilesAtProjectRoot=false")];
             assert_eq!(compiler_defaults(&cfg), json!({ACCESS_OPTIONS[0]: "warning", ACCESS_OPTIONS[1]: "ignore"}));
         }
+        with_url(&mut cfg, file.to_string_lossy().into_owned());
+        assert_eq!(
+            compiler_defaults(&cfg),
+            json!({ACCESS_OPTIONS[0]: "warning", ACCESS_OPTIONS[1]: "ignore"}),
+            "a path"
+        );
         cfg.args.push("--jvm-arg=-Djava.import.generatesMetadataFilesAtProjectRoot=true".into());
         assert_eq!(compiler_defaults(&cfg), json!({}), "the final JVM property wins");
         cfg.args.pop();
@@ -941,6 +1133,132 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    fn error_at(path: impl Into<PathBuf>) -> (PathBuf, lsp_types::Diagnostic) {
+        (
+            path.into(),
+            lsp_types::Diagnostic {
+                severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+                message: "boom".into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn launch_errors_include_dependencies_but_only_the_launched_modules_tests() {
+        for output in ["target/classes", "build/classes/java/main", "build/classes/kotlin/main"] {
+            let cp = JavaClasspath {
+                class_paths: vec!["/p/web/target/classes".into(), format!("/p/service/{output}"), "/m2/lib.jar".into()],
+                module_paths: vec!["/p/api/target/classes".into()],
+                ..Default::default()
+            };
+            let paths = [
+                "/p/web/src/main/java/Main.java",
+                "/p/web/src/test/java/MainTest.java",
+                "/p/service/src/main/java/Service.java",
+                "/p/service/src/test/java/ServiceTest.java",
+                "/p/other/src/main/java/Other.java",
+                "/p/web-other/src/main/java/Other.java",
+                "/p/api/src/main/java/Api.java",
+                "/p/web/src/testing/Real.java",
+            ];
+            for (test, expected) in [(false, 4), (true, 5)] {
+                let scope = LaunchScope::new(Path::new("/p/web"), test, Some(&cp));
+                assert_eq!(launch_compile_errors(&scope, paths.iter().map(|p| error_at(*p)).collect()).1, expected);
+                assert!(scope.includes(Path::new("/p/service/src/main/java/Service.java")));
+                assert!(!scope.includes(Path::new("/p/service/src/test/java/ServiceTest.java")));
+            }
+        }
+    }
+
+    #[test]
+    fn debug_launch_ignores_mdep_reactor_packaging_errors() {
+        let cp = JavaClasspath {
+            class_paths: vec!["/p/app/target/classes".into(), "/p/library/target/classes".into()],
+            ..Default::default()
+        };
+        let scope = LaunchScope::new(Path::new("/p/app"), false, Some(&cp));
+        let diagnostic = |message: &str| lsp_types::Diagnostic {
+            severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+            message: message.into(),
+            range: lsp_types::Range::new(lsp_types::Position::new(299, 21), lsp_types::Position::new(299, 31)),
+            ..Default::default()
+        };
+        // m2e's BuildProblemInfo: the CoreException message, then the execution key,
+        // then the stack whose cause is the plugin's MDEP-187 / MDEP-98 text.
+        let copy = "Failed to execute mojo org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy-dependencies {execution: copy-dependencies} (org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy-dependencies:copy-dependencies:package)\n\norg.eclipse.core.runtime.CoreException: Failed to execute mojo org.apache.maven.plugins:maven-dependency-plugin:3.6.1:copy-dependencies {execution: copy-dependencies}\n\t at org.eclipse.m2e.core.project.configurator.MojoExecutionBuildParticipant.build(MojoExecutionBuildParticipant.java:57)\nCaused by: org.apache.maven.plugin.MojoExecutionException:\nArtifact has not been packaged yet. When used on reactor artifact, copy should be executed after packaging: see MDEP-187.";
+        let unpack = "Failed to execute mojo org.apache.maven.plugins:maven-dependency-plugin:3.6.1:unpack-dependencies {execution: unpack-dependencies}\nCaused by: org.apache.maven.plugin.MojoExecutionException: Artifact has not been packaged yet. When used on reactor artifact, unpack should be executed after packaging: see MDEP-98.";
+        let other_mojo = "Failed to execute mojo org.apache.maven.plugins:maven-compiler-plugin:3.13.0:compile {execution: default-compile}";
+        let (errors, count) = launch_compile_errors(
+            &scope,
+            vec![
+                (PathBuf::from("/p/app/pom.xml"), diagnostic(copy)),
+                (PathBuf::from("/p/app/pom.xml"), diagnostic(unpack)),
+                (PathBuf::from("/p/app/src/main/java/App.java"), diagnostic("App cannot be resolved to a type")),
+                (PathBuf::from("/p/app/pom.xml"), diagnostic(other_mojo)),
+            ],
+        );
+        assert_eq!(count, 2);
+        assert_eq!(&*errors[0].path, Path::new("/p/app/pom.xml"));
+        assert_eq!(errors[0].message, other_mojo);
+        assert_eq!(&*errors[1].path, Path::new("/p/app/src/main/java/App.java"));
+        assert_eq!(errors[1].message, "App cannot be resolved to a type");
+        let (_, only_packaging) =
+            launch_compile_errors(&scope, vec![(PathBuf::from("/p/app/pom.xml"), diagnostic(copy))]);
+        assert_eq!(only_packaging, 0);
+    }
+
+    #[test]
+    fn unresolved_classpaths_retain_all_errors() {
+        for cp in [
+            None,
+            Some(JavaClasspath::default()),
+            Some(JavaClasspath { class_paths: vec!["/unknown/output".into()], ..Default::default() }),
+            Some(JavaClasspath { class_paths: vec!["/m2/lib.jar".into()], ..Default::default() }),
+            Some(JavaClasspath {
+                class_paths: vec!["/p/web/target/classes".into(), "/unknown/output".into()],
+                ..Default::default()
+            }),
+        ] {
+            let scope = LaunchScope::new(Path::new("/p/web"), false, cp.as_ref());
+            let diagnostics = ["/p/service/src/main/java/Service.java", "/p/other/src/test/java/Test.java"];
+            assert_eq!(launch_compile_errors(&scope, diagnostics.into_iter().map(error_at).collect()).1, 2);
+        }
+    }
+
+    #[test]
+    fn launch_scope_normalizes_windows_drive_letters_and_separators() {
+        let cp = JavaClasspath { class_paths: vec![r"C:\p\web\target\classes".into()], ..Default::default() };
+        let scope = LaunchScope::new(Path::new(r"c:\p\web"), false, Some(&cp));
+        assert!(scope.includes(Path::new("C:/p/web/src/main/java/Main.java")));
+        assert!(!scope.includes(Path::new(r"C:\p\web\src\test\java\MainTest.java")));
+        assert!(!scope.includes(Path::new("C:/p/web-other/src/main/java/Main.java")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_scope_resolves_symlinks_and_project_reference_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let module = tmp.path().join("web");
+        let dependency = tmp.path().join("service");
+        std::fs::create_dir_all(module.join("src/main/java")).unwrap();
+        std::fs::create_dir_all(&dependency).unwrap();
+        std::fs::write(dependency.join(".project"), "").unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&module, &alias).unwrap();
+        let cp = JavaClasspath {
+            class_paths: vec![
+                alias.join("target/classes").to_string_lossy().into_owned(),
+                crate::uri::path_to_uri_string(&dependency),
+            ],
+            ..Default::default()
+        };
+        let scope = LaunchScope::new(&alias, false, Some(&cp));
+        assert!(scope.includes(&dunce::canonicalize(&module).unwrap().join("src/main/java/Deleted.java")));
+        assert!(scope.includes(&dependency.join("src/main/java/Service.java")));
+        assert!(!scope.includes(&dependency.join("src/test/java/ServiceTest.java")));
+    }
+
     #[test]
     fn classpaths() {
         let v = json!({
@@ -959,10 +1277,18 @@ mod tests {
 
     #[test]
     fn ports_settings_and_status() {
-        assert_eq!(parse_port(&json!(53122)), Some(53122));
-        assert_eq!(parse_port(&json!("4711")), Some(4711));
-        assert_eq!(parse_port(&json!(70000)), None);
-        assert_eq!(parse_port(&Value::Null), None);
+        assert_eq!(parse_debug_server(&json!(53122)), Some((53122, None)));
+        assert_eq!(parse_debug_server(&json!("4711")), Some((4711, None)));
+        assert_eq!(parse_debug_server(&json!(70000)), None);
+        assert_eq!(parse_debug_server(&Value::Null), None);
+        // java-debug 0.60.1+ asked for protocol version 2.
+        assert_eq!(
+            parse_debug_server(&json!({ "port": 53122, "authToken": "a1B2_c3", "host": "127.0.0.1" })),
+            Some((53122, Some("a1B2_c3".to_owned())))
+        );
+        assert_eq!(parse_debug_server(&json!({ "port": 53122 })), None);
+        assert_eq!(parse_debug_server(&json!({ "port": 53122, "authToken": "x\r\nContent-Length: 2" })), None);
+        assert_eq!(java_debug_auth_preamble("a1B2_c3"), "JavaDebug-Auth: a1B2_c3\r\n\r\n");
         let s = json!({ "org.eclipse.jdt.ls.core.vm.location": "/jdk21" });
         assert_eq!(parse_vm_location(&s), Some(PathBuf::from("/jdk21")));
         assert_eq!(parse_vm_location(&json!({})), None);
@@ -975,6 +1301,9 @@ mod tests {
     fn error_classification() {
         let e = IdeError::invalid("Given URI does not belong to any Java project.");
         assert!(not_imported(&e));
+        assert!(not_imported(&IdeError::invalid(
+            "Launch configuration 1793342372874 references non-existing project knowledge."
+        )));
         assert!(missing_bundle(&IdeError::invalid("No delegateCommandHandler for vscode.java.startDebugSession")));
         assert!(!missing_bundle(&e));
     }

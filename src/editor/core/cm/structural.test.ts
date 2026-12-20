@@ -173,6 +173,17 @@ describe("planMoveStatement", () => {
     );
   });
 
+  it("swaps whole Go switch branches whose range runs to the next line's start", () => {
+    const GO = 'func f(x int) {\n\tswitch x {\n\tcase 1:\n\t\tprintln("one")\n\tcase 2:\n\t\tprintln("two")\n\t}\n}\n';
+    const s = state(GO.replace("case 1", "case| 1"), comments("//"));
+    const one = node(s, 'case 1:\n\t\tprintln("one")\n');
+    const two = node(s, 'case 2:\n\t\tprintln("two")\n');
+    const plan = planMoveStatement(s, ranges({ statement: one, nextStatement: two }), false);
+    expect(withCaret(s, plan.kind === "move" ? plan.spec : null)).toBe(
+      'func f(x int) {\n\tswitch x {\n\tcase 2:\n\t\tprintln("two")\n\tcase| 1:\n\t\tprintln("one")\n\t}\n}\n',
+    );
+  });
+
   it("moves a multi-line statement up over its previous sibling", () => {
     const s = kt("if (a");
     const r = ranges({
@@ -257,6 +268,134 @@ describe("completeStatementSpec (text rules)", () => {
     const s = state("if (x)| // c", [comments("//"), indentUnit.of("    ")]);
     expect(withCaret(s, completeStatementSpec(s, "kotlin"))).toBe("if (x) { // c\n    |\n}");
   });
+
+  it("closes unclosed brackets before an existing `{` on a block header (#10956)", () => {
+    const ext = [comments("//"), indentUnit.of("    ")];
+    const javaIf = state(
+      "        if (StringUtils.isNotBlank(validator) {|\n            return validator;\n        }\n",
+      ext,
+    );
+    expect(withCaret(javaIf, completeStatementSpec(javaIf, "java"))).toBe(
+      "        if (StringUtils.isNotBlank(validator)) {\n            |\n            return validator;\n        }\n",
+    );
+    const nested = state("    if (arr[0 {|\n", ext);
+    expect(withCaret(nested, completeStatementSpec(nested, "typescript"))).toBe("    if (arr[0]) {\n        |\n");
+    const elseIf = state("    } else if (foo(x) {|\n", ext);
+    expect(withCaret(elseIf, completeStatementSpec(elseIf, "java"))).toBe("    } else if (foo(x)) {\n        |\n");
+    const balanced = state("    if (x) {|\n", ext);
+    expect(withCaret(balanced, completeStatementSpec(balanced, "java"))).toBe("    if (x) {\n        |\n");
+  });
+
+  it("does not close outer brackets before an expression or lambda `{`", () => {
+    const ext = [comments("//"), indentUnit.of("  ")];
+    for (const [line, lang] of [
+      ["foo({|", "typescript"],
+      ["foo(a, {|", "typescript"],
+      ["items.map((x) => {|", "typescript"],
+      ["if (items.some(x => {|", "typescript"],
+      ["list.forEach(x -> {|", "java"],
+    ] as const) {
+      const s = state(line, ext);
+      expect(withCaret(s, completeStatementSpec(s, lang))).toBe(`${line.replace("|", "")}\n  |`);
+    }
+  });
+});
+
+describe("completeStatementSpec: foreach and elseif", () => {
+  const ext = [comments("//"), indentUnit.of("    ")];
+  it("gives a PHP or C# foreach a body instead of ending it with `;`", () => {
+    for (const [head, language] of [
+      ["foreach ($xs as $x)", "php"],
+      ["foreach ($map as $k => $v)", "php"],
+      ["elseif ($x)", "php"],
+      ["foreach (var x in xs)", "csharp"],
+    ] as const) {
+      const s = state(`${head}|`, ext);
+      expect(withCaret(s, completeStatementSpec(s, language))).toBe(`${head} {\n    |\n}`);
+    }
+    const bare = state("foreach|", ext);
+    expect(withCaret(bare, completeStatementSpec(bare, "php"))).toBe("foreach (|) {\n}");
+  });
+});
+
+describe("completeStatementSpec: C and C++ type definitions", () => {
+  const ext = [comments("//"), indentUnit.of("    ")];
+  it("ends a struct, class, union or enum with `};`", () => {
+    for (const [head, language] of [
+      ["struct S", "c"],
+      ["typedef struct Node", "c"],
+      ["union U", "c"],
+      ["enum Color", "c"],
+      ["class A", "cpp"],
+      ["class B : public A", "cpp"],
+      ["enum class E : int", "cpp"],
+      ["template <typename T> class Box", "cpp"],
+    ] as const) {
+      const s = state(`${head}|`, ext);
+      expect(withCaret(s, completeStatementSpec(s, language))).toBe(`${head} {\n    |\n};`);
+    }
+  });
+
+  it("keeps a plain `}` for namespaces and control flow", () => {
+    for (const head of ["if (x)", "namespace n"]) {
+      const s = state(`${head}|`, ext);
+      expect(withCaret(s, completeStatementSpec(s, "cpp"))).toBe(`${head} {\n    |\n}`);
+    }
+  });
+});
+
+describe("completeStatementSpec: TypeScript and Python", () => {
+  const ts = [comments("//", ["/*", "*/"]), indentUnit.of("  ")];
+  const py = [comments("#"), indentUnit.of("    ")];
+  const complete = (text: string, language: string, ext: Extension) => {
+    const s = state(text, ext);
+    return withCaret(s, completeStatementSpec(s, language));
+  };
+
+  it("gives an unfinished arrow function a block body", () => {
+    expect(complete("const f = (x: number) =>|", "typescript", ts)).toBe("const f = (x: number) => {\n  |\n};");
+    expect(complete("  items.map((x) =>|", "typescript", ts)).toBe("  items.map((x) => {\n    |\n  });");
+  });
+
+  it("closes an unfinished object or call before the `;`", () => {
+    expect(complete('const obj = { name: "Ada"|', "typescript", ts)).toBe('const obj = { name: "Ada" };\n|');
+    expect(complete("foo(a, bar(2|", "typescript", ts)).toBe("foo(a, bar(2));\n|");
+    expect(complete("call(a,|", "typescript", ts)).toBe("call(a,\n|");
+  });
+
+  it("finishes every Python compound statement header with `:`", () => {
+    for (const head of [
+      "async def fetch(url)",
+      "with open(path) as f",
+      "except ValueError",
+      "case 1",
+      "match command",
+      "try",
+      "async for x in xs",
+    ])
+      expect(complete(`${head}|`, "python", py)).toBe(`${head}:\n    |`);
+    expect(complete("def f(x|", "python", py)).toBe("def f(x):\n    |");
+    expect(complete("match = 5|", "python", py)).toBe("match = 5\n|");
+  });
+});
+
+describe("completeStatementSpec: function names without a parameter list", () => {
+  const ext = [comments("//"), indentUnit.of("    ")];
+  it("adds the parameter list before the body", () => {
+    for (const [head, language] of [
+      ["func f", "go"],
+      ["fn f", "rust"],
+      ["pub async fn load<T>", "rust"],
+      ["fun f", "kotlin"],
+      ["private suspend fun load", "kotlin"],
+      ["function f", "javascript"],
+    ] as const) {
+      const s = state(`${head}|`, ext);
+      expect(withCaret(s, completeStatementSpec(s, language))).toBe(`${head}() {\n    |\n}`);
+    }
+    const done = state("func f(x int)|", ext);
+    expect(withCaret(done, completeStatementSpec(done, "go"))).toBe("func f(x int) {\n    |\n}");
+  });
 });
 
 describe("planCompleteStatement", () => {
@@ -267,6 +406,34 @@ describe("planCompleteStatement", () => {
     const at = s.doc.line(1).to;
     const out = withCaret(s, planCompleteStatement(s, "java", null, errs(missing(s, at, ")"))));
     expect(out).toBe("    if (a > 0) {\n        |\n    }\n    b();\n");
+  });
+
+  it("closes unclosed parens before an existing `{` instead of after it (#10956)", () => {
+    const body = "        if (StringUtils.isNotBlank(validator) {|\n            return validator;\n        }\n";
+    const s = state(body, java);
+    const beforeBrace = s.doc.line(1).text.indexOf("{");
+    // Tree-sitter reports missing `)` before `{`
+    expect(withCaret(s, planCompleteStatement(s, "java", null, errs(missing(s, beforeBrace, ")"))))).toBe(
+      "        if (StringUtils.isNotBlank(validator)) {\n            |\n            return validator;\n        }\n",
+    );
+    // Tree-sitter reports an unexpected error on `{` with caret before `{`
+    const caretBefore = state(
+      "        if (StringUtils.isNotBlank(validator)| {\n            return validator;\n        }\n",
+      java,
+    );
+    expect(
+      withCaret(
+        caretBefore,
+        planCompleteStatement(caretBefore, "java", null, errs(unexpected(caretBefore, beforeBrace, beforeBrace + 1))),
+      ),
+    ).toBe(
+      "        if (StringUtils.isNotBlank(validator)) {\n            |\n            return validator;\n        }\n",
+    );
+    // Trailing comment after `{`
+    const commented = state("    if (foo(x) { // note|\n        bar();\n    }\n", java);
+    expect(
+      withCaret(commented, planCompleteStatement(commented, "java", null, errs(missing(commented, 15, ")")))),
+    ).toBe("    if (foo(x)) { // note\n        |\n        bar();\n    }\n");
   });
 
   it("closes brackets a broken line left open, before the `;`", () => {
@@ -288,6 +455,51 @@ describe("planCompleteStatement", () => {
   it("indents the body after a complete keyword-block head", () => {
     const s = state("def f(x)|\n  x\nend\n", indentUnit.of("  "));
     expect(withCaret(s, planCompleteStatement(s, "ruby", null, errs()))).toBe("def f(x)\n  |\n  x\nend\n");
+  });
+
+  it("gives a Java block head a body even when tree-sitter asks for a `;`", () => {
+    const plan = (text: string) => {
+      const s = state(text, java);
+      const at = s.doc.line(1).to;
+      return withCaret(s, planCompleteStatement(s, "java", null, errs(missing(s, at, ";"))));
+    };
+    expect(plan("    if (true)|\n")).toBe("    if (true) {\n        |\n    }\n");
+    expect(plan("public class App|\n")).toBe("public class App {\n    |\n}\n");
+    expect(plan("    public void run()|\n")).toBe("    public void run() {\n        |\n    }\n");
+    expect(plan("    private static <T> List<T> of(T a, int b) throws IOException|\n")).toBe(
+      "    private static <T> List<T> of(T a, int b) throws IOException {\n        |\n    }\n",
+    );
+    expect(plan("    public App()|\n")).toBe("    public App() {\n        |\n    }\n");
+    expect(plan("    abstract void run()|\n")).toBe("    abstract void run();\n    |\n");
+  });
+
+  it("starts a loop or condition header for a bare keyword", () => {
+    const s = state("    for|\n", java);
+    expect(withCaret(s, planCompleteStatement(s, "java", null, errs()))).toBe("    for (|) {\n    }\n");
+    const w = state("    } else if|\n", java);
+    expect(withCaret(w, completeStatementSpec(w, "java"))).toBe("    } else if (|) {\n    }\n");
+  });
+
+  it("closes an unterminated string before the `;`", () => {
+    const s = state('    String m = "hello|\n', java);
+    const at = s.doc.line(1).to;
+    expect(withCaret(s, planCompleteStatement(s, "java", null, errs(missing(s, at, ";"))))).toBe(
+      '    String m = "hello";\n    |\n',
+    );
+    const done = state('    f("a\\"b", \'"\')|\n', java);
+    expect(withCaret(done, completeStatementSpec(done, "java"))).toBe('    f("a\\"b", \'"\');\n    |\n');
+  });
+
+  it("takes a Rust lifetime for no quote", () => {
+    const s = state("    let s: &'a str = x|\n", java);
+    expect(withCaret(s, completeStatementSpec(s, "rust"))).toBe("    let s: &'a str = x;\n    |\n");
+  });
+
+  it("leaves calls and statements to the `;`", () => {
+    for (const line of ["    foo(a, b)", "    System.out.println(x)", "    return foo(x)", "    throw new Error(m)"]) {
+      const s = state(`${line}|\n`, java);
+      expect(withCaret(s, completeStatementSpec(s, "java"))).toBe(`${line};\n    |\n`);
+    }
   });
 
   it("places a missing `;` before a trailing comment", () => {

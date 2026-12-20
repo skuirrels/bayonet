@@ -69,7 +69,9 @@ export function hostFromConfig(configs: Map<string, string>[]): string {
     return null;
   };
   const port = get("server.port");
-  const ssl = /^true$/i.test(get("server.ssl.enabled") ?? "") || !!get("server.ssl.key-store");
+  // `server.ssl.enabled` defaults to true, so a key store alone turns TLS on; an explicit false turns it off.
+  const enabled = get("server.ssl.enabled") ?? "";
+  const ssl = /^true$/i.test(enabled) || (!/^false$/i.test(enabled) && !!get("server.ssl.key-store"));
   const scheme = ssl ? "https" : "http";
   const portNum = port && /^\d+$/.test(port) && port !== "0" ? Number(port) : 8080;
   const context = [
@@ -139,10 +141,15 @@ export function renderRequest(e: Endpoint, opts: RenderOptions): string {
     `### ${e.className}.${e.methodName}`,
     `${e.httpMethod} ${opts.host}${path}${query ? `?${query}` : ""}`,
   ];
-  const headers = [...e.headers];
-  const contentType = e.consumes ?? (e.bodyType ? "application/json" : null);
+  // Mapping media types take precedence over bound header placeholders.
+  const headers = e.headers.filter(
+    ({ name }) =>
+      !(e.produces && name.toLowerCase() === "accept") && !(e.consumes && name.toLowerCase() === "content-type"),
+  );
+  const suppliedType = headers.find((h) => h.name.toLowerCase() === "content-type");
+  const contentType = e.consumes ?? suppliedType?.value ?? (e.bodyType ? "application/json" : null);
   if (e.produces) headers.unshift({ name: "Accept", value: e.produces });
-  if (contentType && (e.bodyType || e.consumes)) headers.push({ name: "Content-Type", value: contentType });
+  if (contentType && !suppliedType) headers.push({ name: "Content-Type", value: contentType });
   for (const h of headers) lines.push(`${h.name}: ${h.value}`);
   if (e.bodyType) {
     lines.push("");
@@ -179,25 +186,36 @@ export interface SourceReader {
 
 const dirname = (p: string) => p.replace(/[\\/][^\\/]*$/, "");
 
-/** The Spring Boot configuration files for `sourcePath` (its module's `src/main/resources`), most specific first. */
-export function configCandidates(sourcePath: string, projectRoot: string | null): string[] {
+/** The Spring Boot configuration files (of `profile`) for `sourcePath` (its module's `src/main/resources`), most specific first. */
+export function configCandidates(sourcePath: string, projectRoot: string | null, profile?: string): string[] {
   const norm = sourcePath.replace(/\\/g, "/");
   const at = norm.lastIndexOf("/src/main/");
   const roots = at >= 0 ? [norm.slice(0, at)] : [];
   if (projectRoot && !roots.includes(projectRoot)) roots.push(projectRoot.replace(/\\/g, "/").replace(/\/$/, ""));
   return roots.flatMap((r) =>
-    ["application.properties", "application.yml", "application.yaml"].map((f) => `${r}/src/main/resources/${f}`),
+    ["properties", "yml", "yaml"].map((x) => `${r}/src/main/resources/application${profile ? `-${profile}` : ""}.${x}`),
   );
 }
 
 export async function findHost(sourcePath: string, projectRoot: string | null, fs: SourceReader): Promise<string> {
-  const configs: Map<string, string>[] = [];
-  for (const path of configCandidates(sourcePath, projectRoot)) {
-    const text = await fs.read(path).catch(() => null);
-    if (text === null) continue;
-    configs.push(path.endsWith(".properties") ? parseProperties(text) : parseYaml(text));
-  }
-  return hostFromConfig(configs);
+  const read = async (paths: string[]) => {
+    const configs: Map<string, string>[] = [];
+    for (const path of paths) {
+      const text = await fs.read(path).catch(() => null);
+      if (text !== null) configs.push(path.endsWith(".properties") ? parseProperties(text) : parseYaml(text));
+    }
+    return configs;
+  };
+  const base = await read(configCandidates(sourcePath, projectRoot));
+  // `spring.profiles.active=dev`: `application-dev.*` overrides the base files (the last profile wins).
+  const active = base.map((c) => resolved(c.get("spring.profiles.active"))).find(Boolean);
+  const profiles = (active ?? "")
+    .split(",")
+    .map((p) => p.trim())
+    .filter((p) => /^[\w.-]+$/.test(p))
+    .reverse();
+  const profiled = await read(profiles.flatMap((p) => configCandidates(sourcePath, projectRoot, p)));
+  return hostFromConfig([...profiled, ...base]);
 }
 
 /**

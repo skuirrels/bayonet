@@ -5,6 +5,7 @@ import { cyclicExpandWord, expandCandidates, prefixStart } from "./wordCompletio
 import type { OutlineItem } from "@/platform/ipc";
 import {
   copyReferenceToClipboard,
+  declaredName,
   pythonModulePath,
   qualifiedReference,
   referenceOffset,
@@ -105,6 +106,25 @@ describe("copy reference", () => {
     ).toBe("A.B#m");
   });
 
+  it("qualifies Kotlin and Scala members like IDEA", () => {
+    const text = "package com.acme.util";
+    expect(
+      qualifiedReference({ ...base, language: "kotlin", path: "/p/src/Svc.kt", text, chain: ["Svc", "get"] }),
+    ).toBe("com.acme.util.Svc#get");
+    expect(
+      qualifiedReference({ ...base, language: "scala", path: "/p/src/Svc.scala", text, chain: ["Svc", "get"] }),
+    ).toBe("com.acme.util.Svc#get");
+  });
+
+  it("strips a language server's signature from a callable's name", () => {
+    expect(declaredName({ name: "getUserById(int)", kind: "method" })).toBe("getUserById");
+    expect(declaredName({ name: "UserService(int)", kind: "constructor" })).toBe("UserService");
+    expect(declaredName({ name: "run()", kind: "function" })).toBe("run");
+    // No signature, or a non-callable kind: the name is kept as is.
+    expect(declaredName({ name: "trim", kind: "method" })).toBe("trim");
+    expect(declaredName({ name: "Strings", kind: "class" })).toBe("Strings");
+  });
+
   it("builds Rust paths from the module tree", () => {
     expect(rustModulePath("/p/crates/x/src/lib.rs")).toBe("crate");
     expect(rustModulePath("/p/src/a/b.rs")).toBe("crate::a::b");
@@ -134,6 +154,19 @@ describe("copy reference", () => {
     expect(
       qualifiedReference({ ...base, language: "go", path: "/p/x.go", text: "package server\n", chain: ["Run"] }),
     ).toBe("server.Run");
+  });
+
+  it("qualifies PHP members with the file's namespace, as PhpStorm does (#9072)", () => {
+    const text = "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass Controller {}\n";
+    const php = { ...base, language: "php", path: "/p/app/Http/Controllers/Controller.php", text };
+    expect(qualifiedReference({ ...php, chain: ["Controller", "beforeAction"] })).toBe(
+      "\\App\\Http\\Controllers\\Controller::beforeAction",
+    );
+    expect(qualifiedReference({ ...php, chain: ["Controller"] })).toBe("\\App\\Http\\Controllers\\Controller");
+    expect(
+      qualifiedReference({ ...php, text: "<?php\nnamespace App { function helper() {} }", chain: ["helper"] }),
+    ).toBe("\\App\\helper");
+    expect(qualifiedReference({ ...php, text: "<?php\nclass Plain {}", chain: ["Plain", "run"] })).toBe("\\Plain::run");
   });
 
   it("falls back to path:line", () => {

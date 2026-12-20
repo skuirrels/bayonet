@@ -4,7 +4,14 @@ import clsx from "clsx";
 import { actionToggled, executeAction, executeActionFrom, getAction } from "@/platform/actions";
 import type { ProjectFileSet } from "@/platform/ipc";
 import { tx as translate, useTx } from "@/platform/i18n";
-import { formatBinding, hasPrimaryModifier, hostBinding, registerKeyClaim, shortcutLabel } from "@/platform/keymap";
+import {
+  formatBinding,
+  hasPrimaryModifier,
+  hostBinding,
+  isMacHost,
+  registerKeyClaim,
+  shortcutLabel,
+} from "@/platform/keymap";
 import {
   Checkbox,
   Dialog,
@@ -76,9 +83,25 @@ const SE_SCOPES: Array<{ value: SeScope; label: string }> = [
 /** Keys the query field handles itself (`onKeyDown`), in every modifier combination. */
 const SEARCH_KEYS: ReadonlySet<string> = new Set(["Enter", "Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
 
+/**
+ * macOS's Ctrl+N / Ctrl+P (Emacs-style, as in the completion popup): the arrow key they stand for.
+ * Elsewhere Ctrl+N is a keymap action (Go to Class), so they stay unclaimed.
+ */
+function emacsArrow(e: {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}): "ArrowDown" | "ArrowUp" | null {
+  if (!isMacHost() || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return null;
+  const key = e.key.toLowerCase();
+  return key === "n" ? "ArrowDown" : key === "p" ? "ArrowUp" : null;
+}
+
 /** Keeps the global keymap off the keys the query field handles while it has focus. */
 export function claimSearchKeys(input: () => HTMLElement | null): () => void {
-  return registerKeyClaim((e) => e.target === input() && SEARCH_KEYS.has(e.key));
+  return registerKeyClaim((e) => e.target === input() && (SEARCH_KEYS.has(e.key) || emacsArrow(e) !== null));
 }
 const ROW = 24;
 const MAX_LIST = 672;
@@ -282,6 +305,8 @@ function SearchEverywhereDialog() {
         return;
       }
       case "file":
+        if (row.folder) return closeThen(() => void executeAction("navigate.selectInProjectView", row.path));
+        return closeThen(() => void openResult(row, { side }));
       case "symbol":
       case "text":
         return closeThen(() => void openResult(row, { side }));
@@ -392,8 +417,9 @@ function SearchEverywhereDialog() {
         return;
       }
     }
-    if (!["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(e.key)) return;
-    const next = listNavigate(e.key, { items: rows, active, isSection: isSectionRow, wrap: !e.shiftKey, pageSize: 10 });
+    const key = emacsArrow(e) ?? e.key;
+    if (!["ArrowDown", "ArrowUp", "PageDown", "PageUp"].includes(key)) return;
+    const next = listNavigate(key, { items: rows, active, isSection: isSectionRow, wrap: !e.shiftKey, pageSize: 10 });
     if (next === null) return;
     e.preventDefault();
     select(next, e);
@@ -418,7 +444,8 @@ function SearchEverywhereDialog() {
   useEffect(() => {
     if (nothingInProject) widenSearchEverywhere(searchQuery);
   }, [nothingInProject, searchQuery]);
-  const canSplit = activeRow?.kind === "file" || activeRow?.kind === "symbol" || activeRow?.kind === "text";
+  const canSplit =
+    (activeRow?.kind === "file" && !activeRow.folder) || activeRow?.kind === "symbol" || activeRow?.kind === "text";
   const onTabKey = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
     e.preventDefault();
@@ -661,7 +688,7 @@ function describe(row: SeRow | undefined): string {
 function previewOf(row: SeRow | undefined): { path: string; line: number; highlights: PreviewHighlight[] } | null {
   switch (row?.kind) {
     case "file":
-      return { path: row.path, line: row.line ?? 0, highlights: [] };
+      return row.folder ? null : { path: row.path, line: row.line ?? 0, highlights: [] };
     case "symbol":
       return {
         path: row.path,
@@ -733,7 +760,16 @@ function ResultRow({
         </span>
       );
     case "file":
-      return <FileRow path={row.path} name={row.name} dir={row.dir} indices={row.nameIndices} line={row.line} />;
+      return (
+        <FileRow
+          path={row.path}
+          name={row.name}
+          dir={row.dir}
+          indices={row.nameIndices}
+          line={row.line}
+          folder={row.folder}
+        />
+      );
     case "symbol":
       return (
         <>
@@ -864,18 +900,20 @@ function FileRow({
   dir,
   indices,
   line,
+  folder,
 }: {
   path: string;
   name: string;
   dir: string;
   indices: number[];
   line: number | null;
+  folder?: boolean;
 }) {
   const deco = useFileDecoration(path);
   const { icon } = useFilePresentation(path);
   return (
     <>
-      <Icon name={icon} size={16} className={styles.icon} />
+      <Icon name={folder ? "folder" : icon} size={16} className={styles.icon} />
       <span className={styles.main}>
         <span className={styles.name} style={deco.color ? { color: deco.color } : undefined}>
           <HighlightedText text={name} indices={indices} tone="strong" />
@@ -888,8 +926,9 @@ function FileRow({
 }
 
 type NavigationRow = Extract<SeRow, { kind: "file" | "symbol" | "text" }>;
+/** A row that opens in an editor (a directory selects in the Project view instead). */
 function isNavigationRow(row: SeRow): row is NavigationRow {
-  return row.kind === "file" || row.kind === "symbol" || row.kind === "text";
+  return (row.kind === "file" && !row.folder) || row.kind === "symbol" || row.kind === "text";
 }
 function openResult(row: NavigationRow, options: Parameters<typeof openLocation>[2]): Promise<void> {
   if (row.kind === "file")

@@ -157,7 +157,7 @@
   background: transparent;
 }
 .select {
-  height: var(--h-control-small);
+  height: var(--h-control);
   font-size: var(--fs-small);
 }
 .host :global(.cm-diffArrows) {
