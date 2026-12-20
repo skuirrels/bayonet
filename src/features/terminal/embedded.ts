@@ -5,14 +5,18 @@
  * a terminal feeds its process).
  */
 import { installTerminalDrop } from "./drop";
+import { installDomRowCache } from "./domRowCache";
 import { installTerminalPaste } from "./paste";
+import { ownTerminalInput } from "./imeInput";
 import { Terminal, type IDisposable } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import "./xtermInput.css";
 import type { EmbeddedTerminal, EmbeddedTerminalOptions } from "@/workbench/contributions";
 import { isImeKey } from "@/platform/ime";
 import { terminalKeyAction } from "./keys";
 import { useProject } from "@/platform/project";
+import { usePlatform } from "@/platform/platformInfo";
 import { workflowSettings } from "@/platform/workflowSettings";
 import { fitScheduler, settledResize } from "./fit";
 import { findTerminalLinks } from "./links";
@@ -52,8 +56,15 @@ export function createEmbeddedTerminal(host: HTMLElement, opts: EmbeddedTerminal
     theme: readTerminalTheme(),
   });
   term.attachCustomKeyEventHandler((e) => {
-    if (isImeKey(e) || terminalKeyAction(e, term.hasSelection()).kind !== "copy") return true;
-    if (e.type === "keydown") void navigator.clipboard?.writeText(term.getSelection()).catch(() => undefined);
+    if (isImeKey(e)) return true;
+    const action = terminalKeyAction(e, term.hasSelection());
+    if (action.kind === "send" && e.key === "Enter") {
+      if (e.type === "keydown") term.input(action.data);
+    } else if (action.kind === "copy") {
+      if (e.type === "keydown") void navigator.clipboard?.writeText(term.getSelection()).catch(() => undefined);
+    } else {
+      return true;
+    }
     e.preventDefault();
     return false;
   });
@@ -92,7 +103,12 @@ export function createEmbeddedTerminal(host: HTMLElement, opts: EmbeddedTerminal
   const removePaste = installTerminalPaste(host, (text) => term.paste(text));
   const removeDrop = installTerminalDrop(host, (text) => term.paste(text));
   term.open(host);
+  installDomRowCache(term);
   if (opts["aria-label"]) term.textarea?.setAttribute("aria-label", opts["aria-label"]);
+  // The same WKWebView input-method fixes as the terminal sessions.
+  if (term.textarea && usePlatform.getState().os === "macos") {
+    disposables.push({ dispose: ownTerminalInput({ host, textarea: term.textarea, send: opts.onData }) });
+  }
 
   const fitter = fitScheduler(() => {
     if (!host.isConnected || host.offsetWidth === 0 || host.offsetHeight === 0) return;

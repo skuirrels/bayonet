@@ -8,7 +8,9 @@ license.workspace = true
 [dependencies]
 ide-dotnet.workspace = true
 blake3.workspace = true
+chardetng.workspace = true
 dunce.workspace = true
+encoding_rs.workspace = true
 ide-core.workspace = true
 zip.workspace = true
 serde.workspace = true

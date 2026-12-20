@@ -998,6 +998,41 @@ fn php_pest_project() {
 }
 
 #[test]
+fn php_framework_servers() {
+    // Laravel: `artisan` at the root.
+    let dir = project(&[("composer.json", r#"{"require":{"laravel/framework":"^12"}}"#), ("artisan", "")]);
+    let c = detect(dir.path());
+    assert_eq!(ids(&c), ["php:artisan-serve"]);
+    let serve = find(&c, "php:artisan-serve");
+    assert_eq!((serve.kind.as_str(), cmdline(serve).as_str()), ("php", "php artisan serve"));
+    assert_eq!(serve.debug_adapter.as_deref(), Some("php-debug"));
+    assert!(!serve.is_test);
+
+    // Symfony: the framework bundle, its console and a front controller.
+    let symfony = r#"{"require":{"symfony/framework-bundle":"^7.2"}}"#;
+    let dir = project(&[("composer.json", symfony), ("bin/console", ""), ("public/index.php", "<?php")]);
+    let c = detect(dir.path());
+    assert_eq!(ids(&c), ["php:symfony-serve"]);
+    let serve = find(&c, "php:symfony-serve");
+    assert_eq!(serve.name, "Symfony server");
+    assert_eq!((serve.kind.as_str(), cmdline(serve).as_str()), ("php", "php -S 127.0.0.1:8000 -t public"));
+    assert_eq!(serve.debug_adapter.as_deref(), Some("php-debug"));
+
+    // A library that uses the bundle, or a console tool without a front controller, serves nothing.
+    for files in [
+        &[("composer.json", symfony), ("public/index.php", "<?php")][..],
+        &[("composer.json", symfony), ("bin/console", "")][..],
+        &[
+            ("composer.json", r#"{"require":{"symfony/console":"^7.2"}}"#),
+            ("bin/console", ""),
+            ("public/index.php", ""),
+        ][..],
+    ] {
+        assert!(detect(project(files).path()).is_empty(), "{files:?}");
+    }
+}
+
+#[test]
 fn php_detection_needs_a_marker() {
     let dir = project(&[("index.php", "<?php")]);
     assert!(detect(dir.path()).is_empty());
@@ -1138,4 +1173,70 @@ fn cmake_subdirectories_are_not_independent_builds() {
         ("lib/CMakeLists.txt", "add_library(lib lib.cpp)"),
     ]);
     assert!(detect(dir.path()).iter().filter(|c| c.kind == "cmake").all(|c| c.cwd.is_none()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_django_project_in_src_uses_the_environment_next_to_it() {
+    let dir = project(&[("pyproject.toml", ""), (".venv/bin/python", ""), ("src/manage.py", "")]);
+    let c = detect(dir.path());
+    let python = dir.path().join(".venv/bin/python").to_string_lossy().into_owned();
+    let server = find(&c, "django:runserver:src");
+    assert_eq!(cmdline(server), format!("{python} manage.py runserver"));
+    assert_eq!(server.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()).as_deref(), Some("src"));
+    assert_eq!(cmdline(find(&c, "django:test:src")), format!("{python} manage.py test"));
+
+    let dir = project(&[("pyproject.toml", ""), ("uv.lock", ""), ("src/manage.py", "")]);
+    assert_eq!(cmdline(find(&detect(dir.path()), "django:runserver:src")), "uv run python manage.py runserver");
+
+    // Its own environment wins, and nothing above the opened project is used.
+    let dir = project(&[(".venv/bin/python", ""), ("app/manage.py", ""), ("app/poetry.lock", "")]);
+    assert_eq!(cmdline(find(&detect(dir.path()), "django:runserver:app")), "poetry run python manage.py runserver");
+    let dir = project(&[(".venv/bin/python", ""), ("app/manage.py", "")]);
+    let c = detect(&dir.path().join("app"));
+    assert_eq!(cmdline(find(&c, "django:runserver")), "python3 manage.py runserver");
+
+    // A folder borrowing the root's environment isn't a pytest project because pytest is installed there.
+    let dir = project(&[
+        ("pyproject.toml", ""),
+        (".venv/bin/python", ""),
+        (".venv/bin/pytest", ""),
+        ("docs/requirements.txt", ""),
+    ]);
+    let c = detect(dir.path());
+    assert!(c.iter().any(|c| c.id == "pytest"));
+    assert!(!c.iter().any(|c| c.id.starts_with("pytest:")), "{:?}", c.iter().map(|c| &c.id).collect::<Vec<_>>());
+}
+
+#[test]
+fn rebar3_projects() {
+    let dir = project(&[("rebar.config", "{erl_opts, [debug_info]}.\n"), ("src/app.erl", "-module(app).\n")]);
+    let c = detect(dir.path());
+    assert_eq!(ids(&c), ["rebar3:shell", "rebar3:eunit"]);
+    assert_eq!(cmdline(&c[0]), "rebar3 shell");
+    assert!(c[1].is_test);
+
+    // Common Test suites in an umbrella app; the project's own rebar3 script.
+    let dir = project(&[
+        ("rebar.config", ""),
+        ("rebar3", "#!/usr/bin/env escript\n"),
+        ("apps/core/test/core_SUITE.erl", "-module(core_SUITE).\n"),
+    ]);
+    let c = detect(dir.path());
+    assert_eq!(ids(&c), ["rebar3:shell", "rebar3:eunit", "rebar3:ct"]);
+    if !cfg!(windows) {
+        assert_eq!(cmdline(find(&c, "rebar3:ct")), "./rebar3 ct");
+    }
+}
+
+#[test]
+fn mix_projects() {
+    let dir = project(&[("mix.exs", "defmodule App.MixProject do\n  defp deps, do: []\nend\n")]);
+    let c = detect(dir.path());
+    assert_eq!(ids(&c), ["mix:iex", "mix:test"]);
+    assert_eq!(cmdline(&c[0]), "iex -S mix");
+    assert!(c[1].is_test);
+
+    let dir = project(&[("mix.exs", "defp deps do\n  [{:phoenix, \"~> 1.7\"}]\nend\n")]);
+    assert_eq!(cmdline(&detect(dir.path())[0]), "iex -S mix phx.server");
 }

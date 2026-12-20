@@ -788,6 +788,38 @@ fn java_applications_and_spring_boot_keep_their_module() {
     assert_eq!(reason(&r, "NoMain"), &SkipReason::NothingToRun);
 }
 
+/// A checkout folder named like a child module's artifactId: IDEA's module is the child.
+#[test]
+fn maven_module_artifact_wins_over_a_folder_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(dir.path()).unwrap().join("demo-service");
+    write(
+        &root,
+        "pom.xml",
+        "<project><artifactId>demo-service-parent</artifactId><packaging>pom</packaging></project>",
+    );
+    write(
+        &root,
+        "app-web/pom.xml",
+        "<project><parent><artifactId>demo-service-parent</artifactId></parent><artifactId>demo-service</artifactId></project>",
+    );
+    write(
+        &root,
+        ".run/Demo.run.xml",
+        &run_file(
+            "Demo",
+            r#"<configuration name="Demo" type="Application" factoryName="Application">
+    <module name="demo-service" />
+    <option name="MAIN_CLASS_NAME" value="com.example.Demo" />
+  </configuration>"#,
+        ),
+    );
+
+    let r = import_from(&root, &[]);
+
+    assert_eq!(get(&r, "Demo").extras.module.as_deref(), Some("app-web"));
+}
+
 /// IDEA writes the working directory as a URL. On Windows `file://$PROJECT_DIR$`
 /// expands to `file://C:/project`, where the drive letter sits where the authority
 /// belongs; read as a path that is `C:project`, which resolves against the project
@@ -1006,4 +1038,75 @@ fn file_urls_expand_module_and_home_macros() {
     assert_eq!(home.args, s(&["main.py"]));
     assert_eq!(cwd(home), Some(PathBuf::from("jobs dir")));
     assert!(home.extras.local);
+}
+
+#[test]
+fn imports_go_application_and_test_configurations() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        ".run/build-linux-amd64.run.xml",
+        &run_file(
+            "build-linux-amd64",
+            r#"<configuration default="false" name="NAME" type="GoApplicationRunConfiguration" factoryName="Go Application" folderName="go-build">
+    <module name="goproject" />
+    <working_directory value="$PROJECT_DIR$" />
+    <go_parameters value="-ldflags &quot;-s -w&quot; -o bin/goproject.linux-amd64" />
+    <envs>
+      <env name="CGO_ENABLED" value="0" />
+      <env name="GOARCH" value="amd64" />
+      <env name="GOOS" value="linux" />
+    </envs>
+    <kind value="PACKAGE" />
+    <package value="goproject" />
+    <directory value="$PROJECT_DIR$" />
+    <filePath value="$PROJECT_DIR$/main.go" />
+    <output_directory value="$PROJECT_DIR$/bin" />
+    <option name="run" value="false" />
+    <method v="2" />
+  </configuration>"#,
+        ),
+    );
+    write(
+        dir.path(),
+        ".run/Test.run.xml",
+        &run_file(
+            "Run tests",
+            r#"<configuration default="false" name="NAME" type="GoTestRunConfiguration" factoryName="Go Test">
+    <module name="goproject" />
+    <working_directory value="$PROJECT_DIR$/pkg" />
+    <go_parameters value="-tags integration" />
+    <kind value="PACKAGE" />
+    <package value="example.com/pkg" />
+    <pattern value="TestLogin" />
+    <parameters value="-v -count=1" />
+    <method v="2" />
+  </configuration>"#,
+        ),
+    );
+    let r = import_from(dir.path(), &[]);
+
+    let app = get(&r, "build-linux-amd64");
+    assert_eq!(app.kind, "go");
+    assert_eq!(app.command, "go");
+    assert_eq!(app.args, s(&["build", "-ldflags", "-s -w", "-o", "bin/goproject.linux-amd64", "goproject"]));
+    assert_eq!(app.env["GOOS"], "linux");
+    assert_eq!(app.extras.params["goKind"], "build");
+    assert_eq!(app.extras.params["scope"], "package");
+    assert_eq!(app.extras.params["target"], "goproject");
+    assert_eq!(app.extras.params["outputDir"], "bin");
+    assert_eq!(app.extras.params["runAfterBuild"], "false");
+    assert_eq!(app.extras.folder.as_deref(), Some("go-build"));
+
+    let test = get(&r, "Run tests");
+    assert!(test.is_test);
+    assert_eq!(test.kind, "go");
+    assert_eq!(
+        test.args,
+        s(&["test", "-tags", "integration", "-run", "TestLogin", "example.com/pkg", "-args", "-v", "-count=1"])
+    );
+    assert_eq!(cwd(test), Some(PathBuf::from("pkg")));
+    assert_eq!(test.extras.params["goKind"], "test");
+    assert_eq!(test.extras.params["pattern"], "TestLogin");
+    assert_eq!(test.extras.params["module"], "pkg");
 }

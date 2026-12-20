@@ -887,6 +887,17 @@ fn outline_more_languages() {
         ",
     );
     check_outline(
+        "prisma",
+        "datasource db {\n  provider = \"sqlite\"\n}\nmodel User {\n  id Int @id\n  @@map(\"users\")\n}\nenum Role {\n  ADMIN\n}\n",
+        "
+        Module db
+        Class User
+          Field id
+        Enum Role
+          EnumMember ADMIN
+        ",
+    );
+    check_outline(
         "nix",
         "{ pkgs, ... }:\nlet\n  foo = 1;\n  bar = x: x;\nin { inherit foo; }\n",
         "
@@ -974,6 +985,28 @@ fn g() {}
 fn folding_typescript_import_run_ending_with_multiline_import() {
     let src = "import { ZodError } from 'zod'\nimport { Library } from './library.js'\nimport {\n  CreationIntent,\n} from './creation-assistant.js'\n";
     assert!(folds("typescript", src).contains(&(0, 4, FoldKind::Imports)));
+}
+
+#[test]
+fn folding_script_imports_in_web_containers() {
+    use ide_core::DocId;
+    use std::sync::Arc;
+
+    let src = "<template><div/></template>\n<script setup lang=\"ts\">\nimport { ref, normalizeStyle } from 'vue'\nimport { Button, CheckableTagGroup, Divider, Space } from 'antdv-next'\n</script>\n";
+    let cache = SyntaxCache::new(Arc::new(Syntax::new()));
+    for id in ["vue", "html", "svelte", "jsp"] {
+        let expected = (2, 3, FoldKind::Imports);
+        assert!(folds(id, src).contains(&expected), "{id}");
+        let doc = DocId::next();
+        cache.open(doc, &lang(id), 0);
+        let cached = cache.folding(doc, &lang(id), 0, src);
+        assert!(cached.iter().any(|f| (f.start_line, f.end_line, f.kind) == expected), "{id}");
+    }
+
+    let js = "<script>\r\nimport a from 'a'\r\nimport b from 'b'\r\n</script>\r\n";
+    assert!(folds("vue", js).contains(&(1, 2, FoldKind::Imports)));
+    let json = "<script type=\"application/json\">\nimport a from 'a'\nimport b from 'b'\n</script>\n";
+    assert!(!folds("vue", json).iter().any(|f| f.2 == FoldKind::Imports));
 }
 
 #[test]
@@ -1425,6 +1458,33 @@ fn outline_visibility_java_ts_python() {
 }
 
 #[test]
+fn outline_visibility_php_explicit_modifiers() {
+    // #8488: PHP `public` must not be treated as Rust `pub(...)` package visibility.
+    let src = r#"<?php
+class Demo
+{
+    const C = 1;
+
+    private $hiddenProp;
+    public $publicProp;
+
+    function implicit() {}
+    public function explicitPublic() {}
+    private function explicitPrivate() {}
+    protected function explicitProtected() {}
+}
+"#;
+    let v = visibilities("php", src);
+    assert_eq!(vis_of(&v, "C"), None);
+    assert_eq!(vis_of(&v, "$hiddenProp"), Some(Visibility::Private));
+    assert_eq!(vis_of(&v, "$publicProp"), Some(Visibility::Public));
+    assert_eq!(vis_of(&v, "implicit"), None);
+    assert_eq!(vis_of(&v, "explicitPublic"), Some(Visibility::Public));
+    assert_eq!(vis_of(&v, "explicitPrivate"), Some(Visibility::Private));
+    assert_eq!(vis_of(&v, "explicitProtected"), Some(Visibility::Protected));
+}
+
+#[test]
 fn merge_visibility_matches_by_name_and_position() {
     fn clear(items: &mut [OutlineItem]) {
         for i in items {
@@ -1486,6 +1546,35 @@ fn spelling_regions_cover_declared_names_only() {
         .map(|r| &java[r.start..r.end])
         .collect();
     assert_eq!(names, ["Bird", "fly", "text"]);
+}
+
+#[test]
+fn spelling_regions_mark_raw_strings() {
+    let py = r#"a = r"\user" + R'\mesage' + fr"\wrd" + rb"\foo" + "\user""#;
+    let found: Vec<(&str, bool)> = syntax()
+        .spelling_regions(&lang("python"), py)
+        .unwrap()
+        .iter()
+        .filter(|r| r.kind == SpellingKind::String)
+        .map(|r| (&py[r.start..r.end], r.raw))
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (r#"r"\user""#, true),
+            (r"R'\mesage'", true),
+            (r#"fr"\wrd""#, true),
+            (r#"rb"\foo""#, true),
+            (r#""\user""#, false),
+        ]
+    );
+    // C# verbatim / Rust raw literals are named by the grammar itself.
+    let cs = r#"var s = @"C:\mesage";"#;
+    let raw = syntax().spelling_regions(&lang("csharp"), cs).unwrap().iter().any(|r| r.raw);
+    assert!(raw, "C# verbatim string should be raw");
+    let rs = r#"let s = r"\mesage";"#;
+    let raw = syntax().spelling_regions(&lang("rust"), rs).unwrap().iter().any(|r| r.raw);
+    assert!(raw, "Rust raw string should be raw");
 }
 
 // ---------------------------------------------------------------------------

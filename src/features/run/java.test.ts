@@ -62,6 +62,16 @@ describe("scanJvmTargets (Java)", () => {
     expect(pick("class B {\n  void main() {}\n}", "B.java")).toEqual([[1, "main", "B", null, false]]);
   });
 
+  it("a Java 25 compact source file's top-level main runs the file's implicit class", () => {
+    const src = "// Run: java Hi.java\nenum Day { MONDAY }\n\nvoid main() {\n  IO.println(Day.MONDAY);\n}\n";
+    expect(pick(src, "examples/Hi.java")).toEqual([[3, "main", "Hi", null, false]]);
+    expect(scanJvmTargets(src, "examples/Hi.java", false)[0]).toMatchObject({ instance: true, compact: true });
+    expect(pick("static void main(String[] args) {}\nvoid helper() {}", "Tool.java")).toEqual([
+      [0, "main", "Tool", null, false],
+    ]);
+    expect(pick("void helper() {}\nint main(String[] a) { return 0; }", "Tool.java")).toEqual([]);
+  });
+
   it("finds JUnit tests, nested @Nested classes and multi-line annotations", () => {
     const src = [
       "package a.b;", // 0
@@ -92,6 +102,29 @@ describe("scanJvmTargets (Java)", () => {
       [13, "test", "a.b.OrderTest$WhenEmpty", "fails", false],
       [15, "suite", "a.b.OrderTest$Fixture", null, false],
       [16, "test", "a.b.OrderTest$Fixture", "inner", false],
+    ]);
+  });
+
+  it("recognizes test targets named with non-ASCII (Chinese) identifiers", () => {
+    const src = [
+      "package a.b;", // 0
+      "import org.junit.jupiter.api.Test;",
+      "public class GutterTest {", // 2
+      "  @Test public void 蚂蚁拉取订单测试() {}", // 3
+      "  @Test public void test报价() {}", // 4
+      "  @Test public void englishMethodName() {}", // 5
+      "}",
+      "class 出票联盟测试 {", // 7
+      "  @Test public void englishMethodName() {}", // 8
+      "}",
+    ].join("\n");
+    expect(pick(src, "src/test/java/a/b/GutterTest.java")).toEqual([
+      [2, "suite", "a.b.GutterTest", null, false],
+      [3, "test", "a.b.GutterTest", "蚂蚁拉取订单测试", false],
+      [4, "test", "a.b.GutterTest", "test报价", false],
+      [5, "test", "a.b.GutterTest", "englishMethodName", false],
+      [7, "suite", "a.b.出票联盟测试", null, false],
+      [8, "test", "a.b.出票联盟测试", "englishMethodName", false],
     ]);
   });
 

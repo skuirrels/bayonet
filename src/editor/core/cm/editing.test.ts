@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { EditorSelection, EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
-import { insertNewlineAndIndent } from "@codemirror/commands";
+import { history, insertNewlineAndIndent, redo, undo } from "@codemirror/commands";
 import { indentService, indentUnit, ensureSyntaxTree } from "@codemirror/language";
 import {
   addCaretsToLineEnds,
   commentLine,
   completeStatement,
+  deleteLine,
   joinLines,
   startNewLine,
   startNewLineBefore,
@@ -17,6 +18,7 @@ import { batchLanguage, commentTokens, findLanguageDescription } from "./languag
 import { toggleCaret } from "./multiCaret";
 import { commentBlock, enterInLineComment, lineCommentStyle } from "./comments";
 import { languages } from "@codemirror/language-data";
+import { java } from "@codemirror/lang-java";
 
 /** Brace languages in miniature: one unit deeper after a line ending in `{`. */
 const javascript = () =>
@@ -89,6 +91,19 @@ describe("start new line", () => {
   });
 });
 
+describe("delete line", () => {
+  it("puts the caret back where the deletion left it on Redo", () => {
+    const v = make("class A {\n    void m() {\n        int count = 1;|\n        print(count);\n    }\n}\n", history());
+    deleteLine(v);
+    const after = show(v);
+    undo(v);
+    expect(show(v)).toBe("class A {\n    void m() {\n        int count = 1;|\n        print(count);\n    }\n}\n");
+    redo(v);
+    expect(show(v)).toBe(after);
+    expect(v.state.doc.toString()).not.toContain("count = 1");
+  });
+});
+
 describe("join lines", () => {
   it("joins the next line with one space, dropping its indent", () => {
     const v = make("let a =| \n    1;\n");
@@ -134,6 +149,22 @@ describe("toggle case", () => {
     expect(v.state.doc.toString()).toBe("foobar");
     toggleCase(v);
     expect(v.state.doc.toString()).toBe("FOOBAR");
+  });
+
+  it("keeps the full selection when case conversion changes its length", () => {
+    const v = make("one [straße] two");
+    toggleCase(v);
+    expect(show(v)).toBe("one [STRASSE] two");
+    toggleCase(v);
+    expect(show(v)).toBe("one [strasse] two");
+  });
+
+  it("preserves a backward selection when the replacement grows", () => {
+    const v = make("straße");
+    v.dispatch({ selection: EditorSelection.range(6, 0) });
+    toggleCase(v);
+    expect(v.state.selection.main.anchor).toBe(7);
+    expect(v.state.selection.main.head).toBe(0);
   });
 
   it("selects the word at the caret without a selection", () => {
@@ -313,6 +344,14 @@ describe("fallback indentation for GDScript", () => {
   });
 });
 
+describe("complete current statement", () => {
+  it("indents the line after an added semicolon like the statement, not as its continuation", () => {
+    const v = make('class A {\n  void f() {\n    String a = "1"|\n    g();\n  }\n}\n', java());
+    completeStatement("java")(v);
+    expect(show(v)).toBe('class A {\n  void f() {\n    String a = "1";\n    |\n    g();\n  }\n}\n');
+  });
+});
+
 describe("fallback indentation boundaries", () => {
   const fallback = (id: string, lineComment = "#") =>
     commentTokens({
@@ -391,6 +430,27 @@ describe("toggle comment where the tokens depend on the syntax context", () => {
   // A JSX comment is `{/* … */}` in JSX children, but its own text parses as
   // JavaScript, where the tokens are `/* … */`.
   const wrap = (body: string) => `const a = (\n  <div>\n    ${body}\n  </div>\n);`;
+
+  it.each(["JSX", "TSX"])("comments a JSX expression child with Ctrl+/ in %s", async (name) => {
+    const mode = await languages.find((l) => l.name === name)!.load();
+    const v = make("const view = <section>\n  |{label}\n</section>;", mode);
+    commentLine(v);
+    expect(v.state.doc.line(2).text).toBe("  {/* {label} */}");
+    commentLine(v);
+    expect(v.state.doc.toString()).toBe("const view = <section>\n  {label}\n</section>;");
+  });
+
+  it.each(["JSX", "TSX"])("comments a selected JSX child subtree with Ctrl+/ in %s", async (name) => {
+    const mode = await languages.find((l) => l.name === name)!.load();
+    const original = "const view = <main>\n  <aside>\n    <strong>ready</strong>\n  </aside>\n</main>;";
+    const v = make(original.replace("<aside>", "[<aside>").replace("</aside>", "</aside>]"), mode);
+    commentLine(v);
+    expect(v.state.doc.toString()).toBe(
+      "const view = <main>\n  {/* <aside>\n    <strong>ready</strong>\n  </aside> */}\n</main>;",
+    );
+    commentLine(v);
+    expect(v.state.doc.toString()).toBe(original);
+  });
 
   it("takes a JSX line comment back out, with the caret", async () => {
     const tsx = await languages.find((l) => l.name === "TSX")!.load();

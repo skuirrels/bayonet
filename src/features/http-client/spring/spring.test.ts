@@ -199,6 +199,61 @@ describe("Spring mappings (Kotlin)", () => {
 });
 
 describe("mapping conditions", () => {
+  it("includes headers required by name while keeping bound defaults", () => {
+    const [controller] = springControllers(`
+@RestController
+@RequestMapping(headers = "X-Tenant")
+class ItemController {
+    @GetMapping(path = "/items",
+        headers = {"X-Scope", "X-Trace", "!X-Deprecated", "X-Mode!=test", "Accept", "Content-Type"})
+    String list(@RequestHeader(name = "x-trace", defaultValue = "brief") String trace) { return ""; }
+}`);
+    expect(renderRequest(controller!.endpoints[0]!, { host: "http://localhost" })).toBe(
+      "### ItemController.list\nGET http://localhost/items\nx-trace: brief\nX-Tenant: {{X-Tenant}}\nX-Scope: {{X-Scope}}\n",
+    );
+  });
+
+  it("uses required mapping values for bound request parameters and headers", () => {
+    const [controller] = springControllers(`
+@RestController
+@RequestMapping(params = {"mode=preview", "page"}, headers = "X-Format=short")
+class ReportController {
+    @GetMapping(path = "/report", params = "type=csv")
+    String report(@RequestParam(defaultValue = "all") String mode, @RequestParam("type") String kind,
+                  @RequestParam(defaultValue = "1") int page, @RequestHeader("x-format") String format) {
+        return "";
+    }
+}`);
+    expect(renderRequest(controller!.endpoints[0]!, { host: "http://localhost:8080" })).toBe(
+      "### ReportController.report\nGET http://localhost:8080/report?mode=preview&type=csv&page=1\nx-format: short\n",
+    );
+  });
+
+  it("uses a mapped Content-Type for the body instead of appending a JSON default", () => {
+    const [controller] = springControllers(`
+@RestController
+class FormController {
+    @PostMapping(path = "/form", headers = "content-type=application/x-www-form-urlencoded")
+    void submit(@RequestBody MultiValueMap<String, String> form) {}
+}`);
+    expect(renderRequest(controller!.endpoints[0]!, { host: "http://localhost", body: { name: "" } })).toBe(
+      "### FormController.submit\nPOST http://localhost/form\ncontent-type: application/x-www-form-urlencoded\n\nname=\n",
+    );
+  });
+
+  it("emits consumes and produces once when the method also binds those headers", () => {
+    const [controller] = springControllers(`
+@RestController
+class ReportController {
+    @PostMapping(path = "/report", consumes = "text/plain", produces = "application/json")
+    String report(@RequestHeader("accept") String accept, @RequestHeader("CONTENT-TYPE") String type,
+                  @RequestHeader("X-Trace") String trace, @RequestBody String report) { return ""; }
+}`);
+    expect(renderRequest(controller!.endpoints[0]!, { host: "http://localhost" })).toBe(
+      "### ReportController.report\nPOST http://localhost/report\nAccept: application/json\nX-Trace: {{X-Trace}}\nContent-Type: text/plain\n\n{}\n",
+    );
+  });
+
   it("keeps a value that has its own '='", () => {
     const [controller] = springControllers(`package demo;
 import org.springframework.web.bind.annotation.*;
@@ -267,6 +322,19 @@ describe("server address", () => {
       "https://localhost:8443",
     );
     expect(hostFromConfig([parseYaml("spring:\n  webflux:\n    base-path: /rx\n")])).toBe("http://localhost:8080/rx");
+  });
+
+  it("uses https for a key store unless server.ssl.enabled is false", () => {
+    const keyStore = "server.port=8443\nserver.ssl.key-store=classpath:keystore.p12\n";
+    expect(hostFromConfig([parseProperties(keyStore)])).toBe("https://localhost:8443");
+    expect(hostFromConfig([parseProperties(`${keyStore}server.ssl.enabled=false\n`)])).toBe("http://localhost:8443");
+    expect(
+      hostFromConfig([parseYaml("server:\n  ssl:\n    enabled: false\n    key-store: classpath:keystore.p12\n")]),
+    ).toBe("http://localhost:8080");
+    // A profile that turns TLS off over a base file that configures it.
+    expect(hostFromConfig([parseProperties("server.ssl.enabled=false\n"), parseProperties(keyStore)])).toBe(
+      "http://localhost:8443",
+    );
   });
 
   it("looks in the module's src/main/resources", async () => {

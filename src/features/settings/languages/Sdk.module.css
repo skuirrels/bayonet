@@ -9,20 +9,24 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-width: 0;
+  min-width: 180px;
   flex: 1;
   max-width: 560px;
 }
 .sdkSelect {
   flex: 1;
-  min-width: 260px;
+  min-width: 0;
 }
 
 .interpreterRow {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-height: var(--h-row);
+}
+.interpreterRow > .sdkField {
+  flex-basis: 260px;
 }
 .interpreterLabel {
   white-space: nowrap;
@@ -371,4 +375,19 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+:global(:root[data-form-factor="phone"]) {
+  .tableToolbar {
+    --size-icon-button-small: var(--h-list-row);
+  }
+  .tableToolbar > .search {
+    flex: 1 1 112px;
+    min-width: 0;
+  }
+  .table :is(th, td) {
+    padding-inline: var(--space-1-5);
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }

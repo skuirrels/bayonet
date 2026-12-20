@@ -1,8 +1,8 @@
 /**
  * Semantic highlighting: `lsp_semantic_tokens` → mark decorations with
  * `cm-sem-*` classes (styled with the --syn-* tokens) layered over the Lezer
- * highlighting. Refreshed after edits (debounced); in between, existing marks
- * are mapped through the changes.
+ * highlighting. The view requests tokens as soon as it opens; edits refresh
+ * them after a debounce, and existing marks are mapped through the changes.
  *
  * Semantic highlighting (Color Scheme › Language Defaults, IDEA's rainbow
  * identifiers): local variables and parameters additionally get
@@ -19,7 +19,7 @@ import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate
 import { commands, type SemanticTokens } from "@/platform/ipc";
 import { editorPrefs } from "@/platform/editorSettings";
 import { debounce, docOf, isUnavailable, lspRequest } from "../lsp";
-import { featureBackoff, onLspRefresh } from "../availability";
+import { featureBackoff, onLspRefresh, onServerSettled } from "../availability";
 import { languageSemantics, type SemanticRange } from "./languages";
 
 // Language folders register their semantics by importing this module; lookups
@@ -227,6 +227,7 @@ const semanticPlugin = ViewPlugin.fromClass(
   class {
     private refresh = debounce(() => void this.run(), 600);
     private offReady: () => void;
+    private offSettled: () => void;
     private rainbow = editorPrefs().semanticHighlighting;
     /** Last answer, re-decorated without a request when Semantic highlighting is toggled. */
     private last: { doc: Text; tokens: SemanticTokens | null } | null = null;
@@ -236,8 +237,15 @@ const semanticPlugin = ViewPlugin.fromClass(
       queueMicrotask(() => {
         if (!this.destroyed) this.decorate(this.view.state.doc, null);
       });
-      this.refresh();
       this.offReady = onLspRefresh("semanticTokens", () => this.refresh());
+      // A server whose request timed out while it was loading the project
+      // (`csharp-ls: textDocument/semanticTokens/full timed out`) sends no
+      // `workspace/semanticTokens/refresh` when the load ends; ask once its
+      // long busy spell settles, like the other background features do.
+      this.offSettled = onServerSettled(() => this.refresh());
+      // Requests semantic tokens while the view opens.
+      // Later refreshes still use the debounced `refresh`.
+      void this.run();
     }
     update(u: ViewUpdate) {
       const tree = syntaxTree(u.state);
@@ -328,6 +336,7 @@ const semanticPlugin = ViewPlugin.fromClass(
       this.destroyed = true;
       this.refresh.cancel();
       this.offReady();
+      this.offSettled();
     }
   },
 );

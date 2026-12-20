@@ -22,6 +22,7 @@ import { diagnosticsAt, type PlacedDiagnostic } from "./diagnostics";
 import { isEmptyMarkup, languageForPath, renderMarkup } from "./markdown";
 import { selectableText } from "@/ui/selectableText";
 import { docOf, lspRequest, reportLspError } from "./lsp";
+import { requestNavigation } from "./configurationNavigation";
 import { offsetToPos, rangeToOffsets } from "./positions";
 import { showHint } from "./hint";
 import { caretAnchor, focusPopup, openPopup, useLspPopup, type DefinitionTarget, type DocEntry } from "./popupStore";
@@ -276,16 +277,23 @@ export async function quickDocumentation(view: EditorView) {
     return;
   }
   const pos = view.state.selection.main.head;
+  // The Documentation tool window needs no anchor in the editor, so a tab left meanwhile still feeds it.
+  const gone = () => !view.dom.isConnected && !docWindowVisible();
+  // Only the popup needs the caret offset inside the text; a save trimming lines above can leave it past the end.
+  const stale = () => gone() || (pos > view.state.doc.length && !docWindowVisible());
   const lookup = showLookupDocs(view);
   if (lookup === "shown") return;
   if (lookup === "showing") {
+    // The item's documentation doesn't depend on the text typed while it loads.
     const doc = await selectedLookupDoc(view).catch(() => null);
+    if (gone()) return;
     if (!doc) showHint(view, "No documentation found");
-    else showDoc(view, { markup: doc.markup, language: doc.language }, pos);
+    else showDoc(view, { markup: doc.markup, language: doc.language }, Math.min(pos, view.state.doc.length));
     return;
   }
   try {
     const hover = await requestHover(view, pos);
+    if (stale()) return;
     if (!hover) {
       showHint(view, "No documentation found");
       return;
@@ -304,7 +312,7 @@ export async function quickDocumentation(view: EditorView) {
       hover.range ? rangeToOffsets(view.state.doc, hover.range).from : pos,
     );
   } catch (e) {
-    reportLspError(view, e, true);
+    if (!stale()) reportLspError(view, e, true);
   }
 }
 
@@ -363,9 +371,12 @@ export async function quickDefinition(view: EditorView, kind: "definition" | "ty
   const doc = docOf(view);
   if (!doc) return;
   const pos = view.state.selection.main.head;
+  const source = view.state.doc;
+  const stale = () => !view.dom.isConnected || view.state.doc !== source || docOf(view) !== doc;
   if (kind === "definition" && showPhpConstructDocumentation(view, pos)) return;
   try {
-    const found = await lspRequest(() => commands.lspGoto(doc.doc, offsetToPos(view.state.doc, pos), kind));
+    const found = await requestNavigation(view, pos, kind);
+    if (stale()) return;
     const seen = new Set<string>();
     const locations = found.filter((l) => {
       const key = `${l.path}:${l.range.start.line}:${l.range.start.col}`;
@@ -378,6 +389,7 @@ export async function quickDefinition(view: EditorView, kind: "definition" | "ty
     const targets = (
       await Promise.all(locations.slice(0, MAX_TARGETS).map((l) => definitionTarget(l, doc.uiMode)))
     ).filter((t): t is DefinitionTarget => !!t);
+    if (stale()) return;
     if (!targets.length) {
       showHint(view, "Cannot read the definition's file");
       return;
@@ -390,6 +402,6 @@ export async function quickDefinition(view: EditorView, kind: "definition" | "ty
       themeClasses: view.themeClasses,
     });
   } catch (e) {
-    reportLspError(view, e, true);
+    if (!stale()) reportLspError(view, e, true);
   }
 }

@@ -114,6 +114,123 @@ describe("Vim engine", () => {
     view.destroy();
   });
 
+  it("applies insert-mode mappings, accepting <esc> in any case", () => {
+    const view = makeView();
+    const cm = getCM(view)!;
+    applyRcCommands(parseVimrc("inoremap jk <esc>").commands);
+    Vim.handleKey(cm as never, "i", "user");
+    expect(cm.state.vim?.insertMode).toBe(true);
+    Vim.handleKey(cm as never, "j", "user");
+    Vim.handleKey(cm as never, "k", "user");
+    expect(cm.state.vim?.insertMode).toBe(false);
+    view.destroy();
+  });
+
+  it.each([
+    ["<f1>", { key: "F1" }],
+    ["<s-tab>", { key: "Tab", shiftKey: true }],
+    ["<c-f>", { key: "f", ctrlKey: true }],
+    ["<C-S-x>", { key: "X", ctrlKey: true, shiftKey: true }],
+    ["<m-x>", { key: "x", altKey: true }],
+    ["<d-x>", { key: "x", metaKey: true }],
+  ])("matches browser key events for %s", (lhs, event) => {
+    const view = makeView();
+    const cm = getCM(view)!;
+    applyRcCommands(parseVimrc(`nnoremap ${lhs} i`).commands);
+    const key = Vim.vimKeyFromEvent(new KeyboardEvent("keydown", event));
+    Vim.handleKey(cm as never, key!, "user");
+    expect(cm.state.vim?.insertMode).toBe(true);
+    view.destroy();
+  });
+
+  it("inserts escaped key notation literally", () => {
+    const view = makeView();
+    const cm = getCM(view)!;
+    applyRcCommands(parseVimrc("inoremap jk <LT>Esc><BAR><BSLASH>").commands);
+    Vim.handleKey(cm as never, "i", "user");
+    Vim.handleKey(cm as never, "j", "user");
+    Vim.handleKey(cm as never, "k", "user");
+    expect(cm.state.vim?.insertMode).toBe(true);
+    expect(view.state.doc.toString()).toBe("<Esc>|\\one two\nthree");
+    view.destroy();
+  });
+
+  it.each([
+    ['let mapleader = " "', ["<Space>", "f", "f"]],
+    ['let mapleader = ","', [",", "f", "f"]],
+    ['let mapleader = "\\\\"', ["\\", "f", "f"]],
+  ])("runs a <leader> mapping whose first key shadows a built-in (%s)", async (leader, keys) => {
+    const ran: string[] = [];
+    const d = registerAction({ id: "navigate.gotoFile", title: "x", run: () => void ran.push("navigate.gotoFile") });
+    const view = makeView();
+    const cm = getCM(view)!;
+    applyRcCommands(parseVimrc(`${leader}\nnmap <leader>ff <Action>(GotoFile)`).commands);
+    for (const k of keys) Vim.handleKey(cm as never, k, "user");
+    await tick();
+    expect(ran).toEqual(["navigate.gotoFile"]);
+    view.destroy();
+    d();
+  });
+
+  it.each([
+    ["nmap dx <Action>(GotoFile)", ["d", "w"], "two\nthree"],
+    ["nmap cs <Action>(GotoFile)", ["c", "w"], " two\nthree"],
+    ["nnoremap yz yy", ["y", "y", "p"], "one two\none two\nthree"],
+  ])("keeps built-in operators a mapping starts with (%s)", async (rc, keys, doc) => {
+    const view = makeView();
+    const cm = getCM(view)!;
+    applyRcCommands(parseVimrc(rc).commands);
+    for (const k of keys) Vim.handleKey(cm as never, k, "user");
+    await tick();
+    expect(view.state.doc.toString()).toBe(doc);
+    applyRcCommands([]);
+    view.destroy();
+  });
+
+  it("keeps built-ins and user mappings consistent across rc reloads that change the leader", async () => {
+    const ran: string[] = [];
+    const d = registerAction({ id: "navigate.gotoFile", title: "x", run: () => void ran.push("navigate.gotoFile") });
+    const view = makeView();
+    const cm = getCM(view)!;
+    const keys = (...ks: string[]) => ks.forEach((k) => Vim.handleKey(cm as never, k, "user"));
+    applyRcCommands(parseVimrc('let mapleader = " "\nnmap <leader>ff <Action>(GotoFile)').commands);
+    applyRcCommands(parseVimrc('let mapleader = ","\nnmap <leader>ff <Action>(GotoFile)').commands);
+    applyRcCommands(parseVimrc('let mapleader = " "\nnmap <leader>ff <Action>(GotoFile)\nnnoremap Q dd').commands);
+    keys("<Space>", "f", "f");
+    await tick();
+    expect(ran).toEqual(["navigate.gotoFile"]);
+    // noremap still reaches the built-ins with a stand-in in the default keymap.
+    keys("Q");
+    await tick();
+    expect(view.state.doc.toString()).toBe("three");
+    applyRcCommands([]);
+    applyRcCommands([]);
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "axbxcx" }, selection: { anchor: 0 } });
+    keys("<Space>");
+    await tick();
+    expect(view.state.selection.main.head).toBe(1);
+    keys("f", "x", ";", ",");
+    await tick();
+    expect(view.state.selection.main.head).toBe(3);
+    keys("<Space>", "f", "f");
+    await tick();
+    expect(ran).toEqual(["navigate.gotoFile"]);
+    view.destroy();
+    d();
+  });
+
+  it("restores the built-in key the leader shadowed once the rc stops using it (#2337)", async () => {
+    const view = makeView();
+    const cm = getCM(view)!;
+    applyRcCommands(parseVimrc('let mapleader = " "\nnmap <leader>ff <Action>(GotoFile)').commands);
+    // A later rc without the space leader puts <Space> → l back.
+    applyRcCommands(parseVimrc("nmap gd <Action>(GotoDeclaration)").commands);
+    Vim.handleKey(cm as never, "<Space>", "user");
+    await tick();
+    expect(view.state.selection.main.head).toBe(1);
+    view.destroy();
+  });
+
   it("keeps an IME composition out of the document in Normal mode", async () => {
     const transient: boolean[] = [];
     const view = makeView([
@@ -208,7 +325,7 @@ describe("Vim engine", () => {
     /** A key's keydown, then the text it types. jsdom reports an Apple vendor, so CodeMirror
      * treats it as Safari and drops the keydown within 100ms of `compositionend`. */
     const press = (view: EditorView, key: string, text: string) => {
-      view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
       typeText(view, text);
     };
     let clock = 0;
@@ -251,6 +368,19 @@ describe("Vim engine", () => {
       press(view, "j", "j");
       await tick();
       expect(view.state.doc.toString()).toBe("");
+      view.destroy();
+    });
+
+    it("drops the text an input method echoes after a key Vim took outside Insert mode (#4402)", async () => {
+      const view = makeView();
+      press(view, "j", "j");
+      expect(view.state.doc.toString()).toBe("one two\nthree");
+      expect(view.state.selection.main.head).toBe(8);
+      press(view, "i", "i");
+      expect(view.state.doc.toString()).toBe("one two\nthree");
+      // Keys typed in the new Insert mode stay text, even the same letter.
+      press(view, "i", "i");
+      expect(view.state.doc.toString()).toBe("one two\nithree");
       view.destroy();
     });
 
@@ -301,7 +431,7 @@ describe("Vim engine", () => {
     view.destroy();
   });
 
-  it("publishes the mode and lets the editor's Escape bindings (popups) go first", () => {
+  it("publishes the mode and leaves Insert mode on the Escape that closes a popup", () => {
     let popupOpen = true;
     const closePopup = Prec.highest(
       keymap.of([{ key: "Escape", run: () => (popupOpen ? !(popupOpen = false) : false) }]),
@@ -317,11 +447,35 @@ describe("Vim engine", () => {
       );
     escape();
     expect(popupOpen).toBe(false);
-    expect(cm.state.vim?.insertMode).toBe(true);
-    escape();
     expect(cm.state.vim?.insertMode).toBe(false);
     Vim.handleKey(cm as never, "v", "user");
     expect(useVimMode.getState().mode).toBe("visual");
+    view.destroy();
+  });
+
+  it("runs the editor's Escape bindings once when Insert mode ends", () => {
+    let runs = 0;
+    const countEscape = Prec.lowest(
+      keymap.of([
+        {
+          key: "Escape",
+          run: () => {
+            runs++;
+            return false;
+          },
+        },
+      ]),
+    );
+    const view = makeView([vimExtension(), countEscape]);
+    view.focus();
+    const cm = getCM(view)!;
+    Vim.handleKey(cm as never, "i", "user");
+    view.contentDOM.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }),
+    );
+    // Vim prevents the default on Escape, so CodeMirror does not replay the keymap.
+    expect(cm.state.vim?.insertMode).toBe(false);
+    expect(runs).toBe(1);
     view.destroy();
   });
 });

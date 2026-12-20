@@ -98,6 +98,34 @@ describe("Icon", () => {
     expect(colour!.querySelectorAll("g")).toHaveLength(2);
   });
 
+  it("draws a theme's Rerun and Stop icons in the filled button's foreground", () => {
+    const unregister = registerExternalIcons([
+      ["ext:t/rerun", '<svg viewBox="0 0 16 16"><path fill="#91B859" d="M1 1h9z"/></svg>'],
+      ["ext:t/rerun-plain", '<svg viewBox="0 0 16 16"><path fill="#91B859" d="M2 2h9z"/></svg>'],
+    ]);
+    setFileIconTheme({
+      file: () => null,
+      folder: () => null,
+      icon: (n) => (n === "rerun-filled" ? "ext:t/rerun" : n === "rerun" ? "ext:t/rerun-plain" : null),
+    });
+    const { container, unmount } = render(
+      <>
+        <Icon name="rerun-filled" />
+        <Icon name="rerun" />
+      </>,
+    );
+    const [filled, plain] = container.querySelectorAll("svg");
+    expect(filled!.innerHTML).toContain("M1 1h9z");
+    expect(filled!.innerHTML).toContain("currentColor");
+    expect(filled!.innerHTML).not.toMatch(/#91B859/i);
+    expect(plain!.innerHTML).toMatch(/#91B859/i);
+    unmount();
+    setFileIconTheme(null);
+    unregister();
+    // The built-in ones are white already.
+    expect(iconMarkup("stop-filled")).toContain('stroke="white"');
+  });
+
   it("preserves the dedicated read/write palettes in both themes", () => {
     for (const [name, light, dark] of [
       ["show-read-access", "#369650", "#57965C"],
@@ -272,6 +300,33 @@ describe("fileIconName", () => {
       const markup = iconMarkup(name)!.replace(/\bm\d+-/g, "");
       expect(seen.get(markup), name).toBeUndefined();
       seen.set(markup, name);
+    }
+  });
+});
+
+describe("image icons", () => {
+  const png =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+  it("renders a raster data URI as an image of the icon's size", () => {
+    const { container } = render(<Icon name={png} size={14} />);
+    const img = container.querySelector("img")!;
+    expect(img.getAttribute("src")).toBe(png);
+    expect([img.width, img.height]).toEqual([14, 14]);
+    expect(container.querySelector("svg")).toBeNull();
+  });
+
+  it("falls back to the file icon for other URIs and oversized images", () => {
+    for (const name of [
+      "https://example.com/avatar.png",
+      "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+      `data:image/png;base64,${"A".repeat(70 * 1024)}`,
+      "data:image/png;base64,not base64!",
+    ]) {
+      const { container, unmount } = render(<Icon name={name} />);
+      expect(container.querySelector("img")).toBeNull();
+      expect(container.querySelector("svg")).toBeTruthy();
+      unmount();
     }
   });
 });

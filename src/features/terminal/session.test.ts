@@ -90,6 +90,19 @@ describe("openFileLink", () => {
     expect(workbench.openFile).toHaveBeenCalledWith("D:/lib/index.js", { selection: { line: 2, col: 6 }, focus: true });
   });
 
+  it("opens the file under a non-ASCII folder, not a same-named one elsewhere", async () => {
+    ipc.commands.fsReadDir.mockImplementation(async (dir: string) =>
+      dir === "/p/src/组件" ? [{ name: "App.tsx", kind: "file" }] : [],
+    );
+    ipc.commands.findFiles.mockResolvedValue([{ path: "/p/src/App.tsx", relPath: "src/App.tsx" }]);
+    await openFileLink(fileLink("error at src/组件/App.tsx:12:5"), "/p");
+    expect(workbench.openFile).toHaveBeenCalledWith("/p/src/组件/App.tsx", {
+      selection: { line: 11, col: 4 },
+      focus: true,
+    });
+    expect(ipc.commands.findFiles).not.toHaveBeenCalled();
+  });
+
   it("falls back to the bare name for a basename-only link", async () => {
     ipc.commands.fsReadDir.mockResolvedValue([]);
     ipc.commands.findFiles.mockResolvedValue([{ path: "/p/x/main.php", relPath: "x/main.php" }]);
@@ -171,6 +184,80 @@ describe("terminal start directory fallback", () => {
     );
     expect(session.state.cwd).toBe("/repo/logs");
     session.dispose();
+  });
+});
+
+describe("terminal restart", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("restarts a session that failed to start on Shift+Enter's Esc+Return as on Enter", async () => {
+    ipc.commands.fsEntryKind.mockResolvedValue("dir");
+    ipc.commands.termSpawn.mockRejectedValueOnce(new Error("no shell")).mockRejectedValueOnce(new Error("no shell"));
+    const session = new TerminalSession({
+      key: "s-restart",
+      cwd: "/repo",
+      onChange: () => undefined,
+      onFocus: () => undefined,
+    });
+    await session.start();
+    expect(session.state.status).toBe("error");
+    session.send("\x1b");
+    expect(session.state.status).toBe("error");
+    session.send("\x1b\r");
+    await vi.waitFor(() => expect(ipc.commands.termSpawn).toHaveBeenCalledTimes(2));
+    session.dispose();
+  });
+});
+
+describe("terminal startup size", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("resizes a freshly spawned PTY to the grid reached while startup was pending", async () => {
+    let release: ((value: { id: number; title: string }) => void) | undefined;
+    ipc.commands.termSpawn.mockImplementationOnce(
+      () =>
+        new Promise<{ id: number; title: string }>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const session = new TerminalSession({ key: "s-start-size", cwd: "/repo", onChange() {}, onFocus() {} });
+    try {
+      session.term.resize(80, 24);
+      const starting = session.start();
+      await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+      expect(ipc.commands.termSpawn).toHaveBeenCalledWith(
+        expect.objectContaining({ cols: 80, rows: 24 }),
+        expect.anything(),
+      );
+      // Resize while startup is still pending.
+      session.term.resize(100, 30);
+      release!({ id: 12, title: "zsh" });
+      await starting;
+      expect(ipc.commands.termResize).toHaveBeenCalledWith(12, 100, 30);
+    } finally {
+      session.dispose();
+    }
+  });
+
+  it("leaves the PTY alone when the grid did not change during startup", async () => {
+    let release: ((value: { id: number; title: string }) => void) | undefined;
+    ipc.commands.termSpawn.mockImplementationOnce(
+      () =>
+        new Promise<{ id: number; title: string }>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const session = new TerminalSession({ key: "s-start-same", cwd: "/repo", onChange() {}, onFocus() {} });
+    try {
+      session.term.resize(80, 24);
+      const starting = session.start();
+      await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+      release!({ id: 13, title: "zsh" });
+      await starting;
+      expect(ipc.commands.termResize).not.toHaveBeenCalled();
+    } finally {
+      session.dispose();
+    }
   });
 });
 

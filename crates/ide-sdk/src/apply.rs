@@ -331,6 +331,11 @@ fn gradle_run_jdk<'a>(
     })
 }
 
+/// The newest installed JDK that Gradle `gradle` runs on.
+fn newest_gradle_jdk(gradle: (u32, u32), installed: &[crate::java::Jdk]) -> Option<&crate::java::Jdk> {
+    installed.iter().filter(|jdk| gradle_supports_java(gradle, jdk.major)).max_by_key(|jdk| jdk.major)
+}
+
 /// Default environment shared by Gradle model builds and Run configurations.
 pub fn gradle_build_env(
     root: &Path,
@@ -421,6 +426,56 @@ pub fn gradle_env(
         env.insert("GRADLE_USER_HOME".into(), home.to_string_lossy().into_owned());
     }
     env
+}
+
+/// Settings › Build Tools › Gradle → jdtls `java.import.gradle.*`: the Java import of the Gradle
+/// build in `build_dir` runs the same Gradle installation, user home and JVM as the IDE's own
+/// Gradle runs ([`gradle_build_env`]: Gradle JVM, else the Project JDK, else an installed JDK
+/// this Gradle version runs on). Without it a project that ships no wrapper is never imported,
+/// one whose caches live in a configured user home resolves no dependencies, and an older Gradle
+/// fails on the JDK jdtls itself runs on. The wrapper stays jdtls's default unless a local
+/// distribution is chosen.
+pub fn configure_gradle_runtime(cfg: &mut LanguageServerConfig, root: &Path, build_dir: &Path, s: &Settings) {
+    if cfg.name != "jdtls" {
+        return;
+    }
+    let g = &s.languages.java.gradle;
+    let mut gradle = serde_json::Map::new();
+    if g.distribution == ide_core::settings::GradleDistribution::Local
+        && let Some(home) = setting_path(root, &g.home)
+    {
+        gradle.insert("home".into(), json!(home.to_string_lossy()));
+        gradle.insert("wrapper".into(), json!({"enabled": false}));
+    }
+    let gradle_build = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"]
+        .iter()
+        .any(|f| build_dir.join(f).is_file());
+    let env = if gradle_build {
+        let command = gradle_command(root, build_dir, s);
+        let command = command.to_string_lossy();
+        let mut env = gradle_build_env(root, build_dir, &command, s, None);
+        // No Project JDK and no Java version the build declares: jdtls would import on its own
+        // runtime, which an older Gradle cannot run on. Use an installed JDK this Gradle supports.
+        if !env.contains_key("JAVA_HOME")
+            && let Some(gradle) = gradle_distribution_version(build_dir, &command)
+            && let Some(jdk) = newest_gradle_jdk(gradle, &crate::java::installed_jdks())
+        {
+            env.insert("JAVA_HOME".into(), jdk.home.to_string_lossy().into_owned());
+        }
+        env
+    } else {
+        gradle_env(root, s, Default::default())
+    };
+    if let Some(home) = env.get("GRADLE_USER_HOME") {
+        gradle.insert("user".into(), json!({"home": home}));
+    }
+    if let Some(home) = env.get("JAVA_HOME") {
+        gradle.insert("java".into(), json!({"home": home}));
+    }
+    if gradle.is_empty() {
+        return;
+    }
+    merge(cfg.settings.get_or_insert_with(|| json!({})), json!({"java": {"import": {"gradle": gradle}}}));
 }
 
 /// Maven options from settings, placed before the goals: `-s <settings.xml>`,
@@ -527,29 +582,78 @@ pub fn prepare_maven_run(config: &mut RunConfig, root: &Path, s: &Settings) {
 pub fn maven_local_repository(root: &Path, s: &Settings) -> Option<PathBuf> {
     let m = &s.languages.java.maven;
     setting_path(root, &m.local_repository).or_else(|| {
-        let text = std::fs::read_to_string(setting_path(root, &m.user_settings)?).ok()?;
-        let repo = crate::java::xml_value(&crate::lombok::strip_xml_comments(&text), "localRepository")?;
-        let home = crate::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
-        let repo = repo.replace("${user.home}", &home);
-        (!repo.is_empty() && !repo.contains("${")).then(|| PathBuf::from(repo))
+        let home = crate::home_dir().unwrap_or_default();
+        settings_local_repository(&setting_path(root, &m.user_settings)?, &home)
     })
+}
+
+/// The local repository a plain `mvn` uses when nothing is configured: `<localRepository>` of
+/// `~/.m2/settings.xml`, else `~/.m2/repository`.
+pub fn default_maven_repository() -> Option<PathBuf> {
+    default_maven_repository_in(&crate::home_dir()?)
+}
+
+pub(crate) fn default_maven_repository_in(home: &Path) -> Option<PathBuf> {
+    let m2 = home.join(".m2");
+    Some(settings_local_repository(&m2.join("settings.xml"), home).unwrap_or_else(|| m2.join("repository")))
+}
+
+/// `<localRepository>` of a Maven `settings.xml`, with `${user.home}` expanded.
+fn settings_local_repository(file: &Path, home: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let repo = crate::java::xml_value(&crate::lombok::strip_xml_comments(&text), "localRepository")?;
+    let repo = repo.replace("${user.home}", &home.to_string_lossy());
+    (!repo.is_empty() && !repo.contains("${")).then(|| PathBuf::from(repo))
 }
 
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// Inserts `<localRepository>` right after the `<settings>` open tag.
-fn inject_local_repository(settings_xml: &str, repo: &str) -> Option<String> {
-    let start = settings_xml.find("<settings")?;
-    let end = settings_xml[start..].find('>')? + start;
-    let mut out = String::with_capacity(settings_xml.len() + repo.len() + 40);
-    out.push_str(&settings_xml[..=end]);
-    out.push_str("<localRepository>");
-    out.push_str(&xml_escape(repo));
-    out.push_str("</localRepository>");
-    out.push_str(&settings_xml[end + 1..]);
-    Some(out)
+/// `settings_xml` with `<localRepository>` set to `repo`: an existing one is replaced, else
+/// one goes right after the `<settings>` open tag. `None` without a `<settings>` element.
+pub(crate) fn with_local_repository(settings_xml: &str, repo: &str) -> Option<String> {
+    use crate::maven_profiles::{find_tag, mask_comments};
+    let masked = mask_comments(settings_xml);
+    let element = format!("<localRepository>{}</localRepository>", xml_escape(repo));
+    if let Some(start) = find_tag(&masked, "<localRepository", 0) {
+        let open_end = start + masked[start..].find('>')?;
+        let end = if masked[..open_end].ends_with('/') {
+            open_end + 1
+        } else {
+            let close = open_end + masked[open_end..].find("</localRepository")?;
+            close + masked[close..].find('>')? + 1
+        };
+        return Some(format!("{}{element}{}", &settings_xml[..start], &settings_xml[end..]));
+    }
+    let start = find_tag(&masked, "<settings", 0)?;
+    let end = start + masked[start..].find('>')?;
+    if masked[..end].ends_with('/') {
+        return None;
+    }
+    Some(format!("{}{element}{}", &settings_xml[..=end], &settings_xml[end + 1..]))
+}
+
+/// The user settings m2e (the JDTLS Maven import) reads, as a file and its text: the
+/// configured `settings.xml`, else `~/.m2/settings.xml`, with the configured local
+/// repository as its `<localRepository>`. m2e reads mirrors, servers and the local
+/// repository from this file only, never from `-Dmaven.repo.local`, which is how the IDE's
+/// own `mvn` runs get the configured repository (#1739). The file is `None` when there is none.
+pub(crate) fn m2e_user_settings(root: &Path, s: &Settings, home: &Path) -> (Option<PathBuf>, String) {
+    let m = &s.languages.java.maven;
+    let file = setting_path(root, &m.user_settings)
+        .or_else(|| Some(home.join(".m2").join("settings.xml")).filter(|f| f.is_file()));
+    let text = file
+        .as_ref()
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .unwrap_or_else(|| "<settings>\n</settings>\n".into());
+    match setting_path(root, &m.local_repository) {
+        Some(repo) => {
+            let merged = with_local_repository(&text, &repo.to_string_lossy());
+            (file, merged.unwrap_or(text))
+        }
+        None => (file, text),
+    }
 }
 
 fn write_m2e_settings(root: &Path, text: &str) -> Option<PathBuf> {
@@ -564,32 +668,36 @@ fn write_m2e_settings(root: &Path, text: &str) -> Option<PathBuf> {
     Some(file)
 }
 
-/// The user settings file m2e (the JDTLS Maven import) should read: the
-/// configured `settings.xml` when it already declares `<localRepository>`,
-/// else a derived copy under `<root>/.openidea/` with the configured local
-/// repository injected. m2e resolves the local repository from the settings
-/// XML, not from `-Dmaven.repo.local`, so without this the import downloads
-/// into `~/.m2/repository` even when the IDE's own `mvn` runs honor the
-/// configured path (#1739). `None` = m2e's default applies.
+/// The user settings file m2e should read (see [`m2e_user_settings`]): the configured
+/// `settings.xml` as it is when no local repository is configured or it already names that
+/// one, else a derived copy under `<root>/.openidea/`. `None` = m2e's default applies.
 pub fn maven_user_settings_for_m2e(root: &Path, s: &Settings) -> Option<PathBuf> {
+    maven_user_settings_for_m2e_in(root, s, &crate::home_dir().unwrap_or_default())
+}
+
+pub(crate) fn maven_user_settings_for_m2e_in(root: &Path, s: &Settings, home: &Path) -> Option<PathBuf> {
     let m = &s.languages.java.maven;
-    if let Some(file) = setting_path(root, &m.user_settings) {
-        let text = std::fs::read_to_string(&file).ok()?;
-        if crate::java::xml_value(&crate::lombok::strip_xml_comments(&text), "localRepository").is_some() {
-            return Some(file);
-        }
-        if let Some(repo) = setting_path(root, &m.local_repository) {
-            let merged = inject_local_repository(&text, &repo.to_string_lossy())?;
-            if let Some(derived) = write_m2e_settings(root, &merged) {
-                return Some(derived);
-            }
-        }
-        return Some(file);
+    let configured = setting_path(root, &m.user_settings);
+    setting_path(root, &m.local_repository)?;
+    let (file, text) = m2e_user_settings(root, s, home);
+    if file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|original| original == text) {
+        return file;
     }
-    let repo = setting_path(root, &m.local_repository)?;
-    let minimal =
-        format!("<settings><localRepository>{}</localRepository></settings>", xml_escape(&repo.to_string_lossy()));
-    write_m2e_settings(root, &minimal)
+    write_m2e_settings(root, &text).or(configured)
+}
+
+/// `conf/settings.xml` of the Maven installation the IDE's `mvn` runs use (Settings ›
+/// Maven home, a version manager's pin, else `mvn` on `PATH`; none with a project wrapper):
+/// `mvn` reads its mirrors and repositories as global settings, m2e only when told to.
+pub fn maven_global_settings(root: &Path, s: &Settings) -> Option<PathBuf> {
+    let mvn = match maven_command(root, s) {
+        Some(mvn) => mvn,
+        None if root.join("mvnw").is_file() || root.join("mvnw.cmd").is_file() => return None,
+        None => crate::exec::which("mvn")?,
+    };
+    let mvn = dunce::canonicalize(&mvn).unwrap_or(mvn);
+    let file = mvn.parent()?.parent()?.join("conf").join("settings.xml");
+    file.is_file().then_some(file)
 }
 
 /// TypeScript `lib` directory for the selected version; `None` = the server's bundled one.
@@ -816,6 +924,13 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
         }
         cfg.command = custom.to_string_lossy().into_owned();
     }
+    // `java -jar` servers run on the project JDK when there is one, like JAR Application runs.
+    if cfg.command == "java"
+        && let Some(java) =
+            project_jdk(root, s).map(|jdk| crate::java::java_executable(&jdk.home)).filter(|j| j.is_file())
+    {
+        cfg.command = java.to_string_lossy().into_owned();
+    }
     let name = cfg.name.clone();
     let name = name.as_str();
 
@@ -943,6 +1058,13 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
                 json!({ "settings": { "java": { "configuration": { "maven": { "userSettings": file } } } } }),
             );
         }
+        if let Some(file) = maven_global_settings(root, s) {
+            let file = file.to_string_lossy();
+            merge_init_options(
+                cfg,
+                json!({ "settings": { "java": { "configuration": { "maven": { "globalSettings": file } } } } }),
+            );
+        }
         // The JVM system property is still forwarded for JVM-level consumers,
         // but it is the settings file above that m2e honors. A
         // `-Dmaven.repo.local` the user put in their own jdtls VM options wins.
@@ -963,7 +1085,11 @@ pub fn configure_server(cfg: &mut LanguageServerConfig, root: &Path, server_root
     if let Some(lib) = tsdk(server_root, s).or_else(|| tsdk(root, s)) {
         let lib_s = lib.to_string_lossy().into_owned();
         match name {
-            "vtsls" => merge_init_options(cfg, json!({ "typescript": { "tsdk": lib_s } })),
+            // vtsls keeps its bundled TypeScript unless told to use the configured one.
+            "vtsls" => merge_init_options(
+                cfg,
+                json!({ "typescript": { "tsdk": lib_s }, "vtsls": { "autoUseWorkspaceTsdk": true } }),
+            ),
             "typescript-language-server" => {
                 merge_init_options(cfg, json!({ "tsserver": { "path": lib.join("tsserver.js").to_string_lossy() } }))
             }
@@ -1069,6 +1195,7 @@ fn custom_server(name: &str, ls: &LanguageServerSettings) -> LanguageServerConfi
         command: ls.command.trim().to_owned(),
         args: Vec::new(),
         env: Default::default(),
+        requires_env: Vec::new(),
         root_markers: ls.root_markers.clone(),
         require_root_marker: false,
         initialization_options: None,
@@ -1103,6 +1230,12 @@ pub fn server_launch_overrides(cfg: &mut LanguageServerConfig, s: &Settings) {
     }
     if let Some(args) = &ls.args {
         cfg.args = args.clone();
+    }
+    // A server shipped as a runnable jar (groovy-language-server-all.jar) runs on `java -jar`;
+    // `configure_server` then picks the project JDK's `java`.
+    if Path::new(&cfg.command).extension().is_some_and(|e| e.eq_ignore_ascii_case("jar")) {
+        let jar = std::mem::replace(&mut cfg.command, "java".to_owned());
+        cfg.args.splice(0..0, ["-jar".to_owned(), jar]);
     }
 }
 
@@ -1273,7 +1406,15 @@ pub fn apply_to_run_configs(configs: &mut [RunConfig], root: &Path, s: &Settings
             "python" | "pytest" | "django-test" => {
                 if let Some(py) = &explicit_python {
                     let runner = PY_RUNNERS.contains(&c.command.as_str());
-                    if (c.kind == "python" || c.kind == "django-test") && (runner || is_python_command(&c.command)) {
+                    // Options for the runner itself (`uv run --with rich …`, `--no-sync`,
+                    // `--project member`) only mean something to it: keep that command (#5874).
+                    let runner_options = runner
+                        && c.args.first().map(String::as_str) == Some("run")
+                        && c.args.get(1).is_some_and(|a| a.starts_with('-'));
+                    if (c.kind == "python" || c.kind == "django-test")
+                        && !runner_options
+                        && (runner || is_python_command(&c.command))
+                    {
                         if runner && c.args.first().map(String::as_str) == Some("run") {
                             // `uv run python …` → `<interpreter> …`
                             let skip = if c.args.get(1).is_some_and(|a| is_python_command(a)) { 2 } else { 1 };
@@ -1671,6 +1812,11 @@ mod gradle_runtime_tests {
         assert_eq!(gradle_run_jdk(Some(21), None, &installed, None).unwrap().major, 21);
         assert_eq!(gradle_run_jdk(Some(19), None, &installed, None).unwrap().major, 21);
         assert!(gradle_run_jdk(None, None, &installed, None).is_none());
+        // The Java import of a build that declares no Java version still needs a JVM its Gradle runs on.
+        assert_eq!(newest_gradle_jdk((8, 4), &installed).unwrap().major, 17);
+        assert_eq!(newest_gradle_jdk((7, 2), &installed).unwrap().major, 11);
+        assert_eq!(newest_gradle_jdk((9, 1), &installed).unwrap().major, 25);
+        assert!(newest_gradle_jdk((9, 0), &installed[4..]).is_none());
     }
 
     #[test]
@@ -1701,6 +1847,87 @@ mod gradle_runtime_tests {
 #[cfg(test)]
 mod maven_linkage_tests {
     use super::*;
+
+    #[test]
+    fn default_maven_repository_reads_the_user_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        assert_eq!(default_maven_repository_in(home), Some(home.join(".m2/repository")));
+        std::fs::create_dir_all(home.join(".m2")).unwrap();
+        let settings = home.join(".m2/settings.xml");
+        std::fs::write(
+            &settings,
+            "<settings><!-- <localRepository>/old</localRepository> --><localRepository>/repo</localRepository></settings>",
+        )
+        .unwrap();
+        assert_eq!(default_maven_repository_in(home), Some(PathBuf::from("/repo")));
+        std::fs::write(&settings, "<settings><localRepository>${user.home}/m2repo</localRepository></settings>")
+            .unwrap();
+        assert_eq!(default_maven_repository_in(home), Some(home.join("m2repo")));
+        std::fs::write(&settings, "<settings><localRepository>${env.REPO}</localRepository></settings>").unwrap();
+        assert_eq!(default_maven_repository_in(home), Some(home.join(".m2/repository")));
+    }
+
+    #[test]
+    fn gradle_import_runs_the_gradle_the_ide_builds_with() {
+        let root = Path::new("/p");
+        let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
+        cfg.settings = Some(json!({"java": {"import": {"gradle": {"enabled": true}}}}));
+        let initial = cfg.clone();
+        let mut settings = Settings::default();
+        configure_gradle_runtime(&mut cfg, root, root, &settings);
+        assert_eq!(cfg, initial, "no Gradle settings: jdtls keeps its own defaults and the wrapper");
+
+        let g = &mut settings.languages.java.gradle;
+        g.distribution = ide_core::settings::GradleDistribution::Local;
+        g.home = "tools/gradle-5.2.1".into();
+        g.user_home = "/caches/gradle".into();
+        g.jvm = "/jdk/8".into();
+        configure_gradle_runtime(&mut cfg, root, root, &settings);
+        let gradle = &cfg.settings.as_ref().unwrap()["java"]["import"]["gradle"];
+        assert_eq!(gradle["enabled"], json!(true), "merged, not replaced");
+        let resolved = |s: &str| json!(setting_path(root, s).unwrap().to_string_lossy());
+        assert_eq!(gradle["home"], json!(root.join("tools/gradle-5.2.1").to_string_lossy()));
+        assert_eq!(gradle["wrapper"]["enabled"], json!(false));
+        assert_eq!(gradle["user"]["home"], resolved("/caches/gradle"));
+        assert_eq!(gradle["java"]["home"], resolved("/jdk/8"));
+
+        // The wrapper distribution keeps the wrapper even with a home left over.
+        let mut cfg = initial.clone();
+        settings.languages.java.gradle.distribution = ide_core::settings::GradleDistribution::Wrapper;
+        configure_gradle_runtime(&mut cfg, root, root, &settings);
+        let gradle = &cfg.settings.as_ref().unwrap()["java"]["import"]["gradle"];
+        assert!(gradle.get("home").is_none() && gradle.get("wrapper").is_none());
+        assert_eq!(gradle["user"]["home"], resolved("/caches/gradle"));
+    }
+
+    #[test]
+    fn gradle_import_of_a_gradle_build_runs_on_the_project_jdk_like_the_ides_builds() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("build.gradle"), "plugins { id 'java' }").unwrap();
+        let jdk = root.join("jdk11");
+        std::fs::create_dir_all(jdk.join("bin")).unwrap();
+        std::fs::write(jdk.join("bin").join(crate::exe("java")), "").unwrap();
+        std::fs::write(jdk.join("release"), "JAVA_VERSION=\"11.0.2\"\n").unwrap();
+        let mut settings = Settings::default();
+        settings.languages.java.jdk = jdk.to_string_lossy().into_owned();
+        let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
+        configure_gradle_runtime(&mut cfg, root, root, &settings);
+        let gradle = &cfg.settings.as_ref().unwrap()["java"]["import"]["gradle"];
+        let expected =
+            gradle_build_env(root, root, &gradle_command(root, root, &settings).to_string_lossy(), &settings, None);
+        assert_eq!(gradle["java"]["home"], json!(expected["JAVA_HOME"]));
+        assert!(expected["JAVA_HOME"].ends_with("jdk11"));
+        assert!(gradle.get("wrapper").is_none(), "the wrapper stays on");
+
+        // An explicit Gradle JVM wins over the Project JDK.
+        settings.languages.java.gradle.jvm = "/gradle-jdk".into();
+        let mut cfg = custom_server("jdtls", &LanguageServerSettings::default());
+        configure_gradle_runtime(&mut cfg, root, root, &settings);
+        let gradle = &cfg.settings.as_ref().unwrap()["java"]["import"]["gradle"];
+        assert_eq!(gradle["java"]["home"], json!(setting_path(root, "/gradle-jdk").unwrap().to_string_lossy()));
+    }
 
     #[test]
     fn explicit_gradle_links_scope_jdt_import_and_unlink_all_disables_gradle() {

@@ -3,6 +3,7 @@ import { parseDotnetRun } from "@/platform/dotnetRun";
 /** Run configuration → DAP launch configuration, per adapter. */
 import { workflowSettings } from "@/platform/workflowSettings";
 import type { LaunchConfig, RunConfig } from "@/platform/ipc";
+import { hostOs } from "@/platform/remote";
 
 function isAbsolute(p: string) {
   return p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p);
@@ -59,19 +60,49 @@ function cargoLaunch(rc: RunConfig, cwd: string, adapter: string): LaunchConfig 
   };
 }
 
-const PYTHON_NAME = /^python[\d.]*(\.exe)?$/;
+const PYTHON_NAME = /^python[\d.]*(\.exe)?$/i;
+
+/** `python` on Windows (`python3` is at most a Store alias there, and venvs have no `python3.exe`), `python3` elsewhere. */
+function systemPython(): string {
+  return hostOs() === "windows" ? "python" : "python3";
+}
 
 function pythonFor(rc: RunConfig, cwd: string): string {
   const cmd = rc.command;
-  const name = cmd.split("/").pop() ?? cmd;
-  if (PYTHON_NAME.test(name)) return resolveCommand(cmd, cwd);
-  // A venv tool such as `.venv/bin/pytest`: use the interpreter next to it.
-  if (cmd.includes("/")) return resolveCommand(cmd.slice(0, cmd.lastIndexOf("/") + 1) + "python", cwd);
-  return "python3";
+  if (PYTHON_NAME.test(commandName(cmd))) return resolveCommand(cmd, cwd);
+  // A venv tool such as `.venv/bin/pytest` or `.venv\Scripts\pytest.exe`: use the interpreter next to it.
+  const dir = cmd.slice(0, Math.max(cmd.lastIndexOf("/"), cmd.lastIndexOf("\\")) + 1);
+  if (dir) return resolveCommand(dir + (hostOs() === "windows" ? "python.exe" : "python"), cwd);
+  return systemPython();
 }
 
 /** Project managers whose `run` executes in the project's environment (`uv run python …`). */
 const PYTHON_RUNNERS = new Set(["uv", "poetry", "pdm", "pipenv", "hatch", "rye"]);
+
+/** `uv run` / `poetry run` / `pdm run` options that take a separate value. */
+const RUNNER_VALUE_OPTIONS = new Set([
+  "--with",
+  "--with-editable",
+  "--with-requirements",
+  "--project",
+  "--directory",
+  "--python",
+  "--package",
+  "--extra",
+  "--group",
+  "--env-file",
+  "--index",
+  "--index-url",
+  "--extra-index-url",
+]);
+
+/** Index of what `run` runs, past the manager's own options (`run --with rich --no-sync app.py`). */
+function runnerOptionsEnd(args: readonly string[]): number {
+  let i = 1;
+  while (i < args.length && args[i]!.startsWith("-") && args[i] !== "-m" && args[i] !== "--module")
+    i += RUNNER_VALUE_OPTIONS.has(args[i]!) ? 2 : 1;
+  return Math.min(i, args.length);
+}
 
 function debugpyLaunch(rc: RunConfig, cwd: string): LaunchConfig {
   const out = base(rc, "debugpy", cwd);
@@ -85,17 +116,22 @@ function debugpyLaunch(rc: RunConfig, cwd: string): LaunchConfig {
     subProcess: dbg.python.attachSubprocess,
   };
   if (dbg.python.gevent) extra.gevent = true;
-  const name = (rc.command.split("/").pop() ?? rc.command).replace(/\.exe$/, "");
+  const name = commandName(rc.command);
   let args = rc.args;
   let tool: string | null = PYTHON_NAME.test(name) ? null : name;
-  if (PYTHON_RUNNERS.has(name) && args[0] === "run" && args[1]) {
-    // The debuggee runs through the manager (`uv run python <debugpy> …`) to get the project's
-    // environment; the adapter and its launcher need a plain interpreter.
-    const python = PYTHON_NAME.test(args[1]) ? args[1] : "python";
-    extra.python = [resolveCommand(rc.command, cwd), "run", python];
-    extra.debugLauncherPython = "python3";
-    tool = PYTHON_NAME.test(args[1]) ? null : args[1];
-    args = args.slice(2);
+  const at = PYTHON_RUNNERS.has(name) && args[0] === "run" ? runnerOptionsEnd(args) : 0;
+  if (at && args[at]) {
+    // The debuggee runs through the manager (`uv run [options] python <debugpy> …`) to get the
+    // project's environment; the adapter and its launcher need a plain interpreter. The
+    // manager's own options (`--with rich`, `--no-sync`, `--project member`) stay with it (#5874).
+    const named = PYTHON_NAME.test(args[at]!);
+    extra.python = [resolveCommand(rc.command, cwd), ...args.slice(0, at), named ? args[at]! : "python"];
+    extra.debugLauncherPython = systemPython();
+    args = args.slice(named ? at + 1 : at);
+    if (args[0] === "--module") args = ["-m", ...args.slice(1)];
+    // `uv run app.py` / `uv run -m app` run Python directly; anything else is a console script.
+    tool = named || args[0] === "-m" || args[0]!.endsWith(".py") ? null : args[0]!;
+    if (tool) args = args.slice(1);
   }
   if (tool) {
     // A console script (`pytest`, `uvicorn`, …): run it as a module.
@@ -377,6 +413,19 @@ function flutterAttach(rc: RunConfig, cwd: string, adapter: string): LaunchConfi
 
 const PHP_NAME = /^php(\d+(\.\d+)*)?(\.exe)?$/i;
 
+/** PHP's options whose value is the next argument (`-S 127.0.0.1:8000`, `-t public`). */
+const PHP_VALUE_OPTIONS = new Set(["-S", "-t", "-c", "-d", "-z"]);
+
+/** Where the script is among `php`'s arguments, after its options and their values; -1 without one. */
+function phpScriptIndex(args: string[]): number {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (PHP_VALUE_OPTIONS.has(arg)) i++;
+    else if (!arg.startsWith("-")) return i;
+  }
+  return -1;
+}
+
 /**
  * php-debug runs `runtimeExecutable runtimeArgs program args` and doesn't enable Xdebug: debug mode and
  * the connection back come from `-d` options, to the free port php-debug picks for `port: 0` (another
@@ -390,8 +439,9 @@ function phpDebugLaunch(rc: RunConfig, cwd: string, php: string | null): LaunchC
   let args: string[];
   if (PHP_NAME.test(name)) {
     // `php [options] script args`: the options stay with PHP; the script is a file (`artisan`).
+    // Its own web server (`php -S … -t public`) has none: every request is a session.
     if (name !== rc.command) runtime = resolveCommand(rc.command, cwd);
-    const at = rc.args.findIndex((a) => !a.startsWith("-"));
+    const at = phpScriptIndex(rc.args);
     runtimeArgs.push(...(at < 0 ? rc.args : rc.args.slice(0, at)));
     program = at < 0 ? "" : join(cwd, rc.args[at]!);
     args = at < 0 ? [] : rc.args.slice(at + 1);

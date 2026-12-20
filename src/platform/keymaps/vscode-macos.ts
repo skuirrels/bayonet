@@ -126,6 +126,7 @@ export const vscodeMacos: Record<string, string[]> = {
 
   // Code
   "code.completion": ["Ctrl+Space"],
+  "code.smartTypeCompletion": [],
   "editor.inlineCompletion.trigger": ["Alt+\\"],
   "editor.inlineCompletion.accept": ["Tab"],
   "editor.inlineCompletion.acceptWord": ["Meta+Right"],
@@ -139,6 +140,7 @@ export const vscodeMacos: Record<string, string[]> = {
   "code.applyQuickFix": [],
   "code.generate": [],
   "code.reformat": ["Alt+Shift+F"],
+  "code.rearrange": [],
   "code.reformatDialog": [],
   "code.optimizeImports": ["Alt+Shift+O"],
   "code.commentLine": ["Meta+/"],
@@ -280,6 +282,8 @@ export const vscodeMacos: Record<string, string[]> = {
   "web.openInBrowser": [],
   "debug.toggleBreakpoint": ["F9"],
   "debug.viewBreakpoints": [],
+  "debug.removeAllBreakpoints": [],
+  "debug.removeAllBreakpointsInFile": [],
   "debug.resume": ["F5"],
   "debug.stepOver": ["F10"],
   "debug.stepInto": ["F11"],
@@ -357,6 +361,9 @@ export const vscodeMacos: Record<string, string[]> = {
   "diff.showSettings": [],
   "diff.prevDifference": ["Shift+F7"],
   "diff.jumpToSource": [],
+  // Compare Directories has no VS Code counterpart.
+  "diff.dirs.synchronizeAll": [],
+  "diff.dirs.showDiff": [],
   // HTTP Client / Database console: run the request or statement at the caret.
   "http.runRequest": ["Meta+Enter"],
   "graphql.runQuery": ["Meta+Enter"],

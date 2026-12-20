@@ -18,6 +18,7 @@ pub mod tomcat;
 mod utf8;
 pub mod which;
 pub mod wrap;
+pub mod xcode;
 
 pub use process::{ProcessManager, StartOptions};
 

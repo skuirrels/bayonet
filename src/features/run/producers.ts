@@ -44,6 +44,8 @@ export interface ToolEnv {
   tool(name: string): LocatedTool | null | undefined;
   /** Where single source files are compiled to. */
   compileDir: string;
+  /** macOS SDK for `clang -isysroot`, so newer compilers don't pick an uninstalled SDK by target version. */
+  macosSysroot?: string | null;
   /** Windows: compile-and-run lines are for `cmd /c` (quoting, `.exe`, `mkdir`). */
   windows?: boolean;
   /** The project interpreter from settings (Python). */
@@ -217,6 +219,7 @@ export type ScriptLanguage =
   | "cpp"
   | "dart"
   | "elixir"
+  | "escript"
   | "scala"
   | "shebang";
 
@@ -256,6 +259,7 @@ export function scriptLanguage(path: string, content?: string): ScriptLanguage |
   if (/\.(cpp|cc|cxx|c\+\+)$/.test(name)) return "cpp";
   if (/\.dart$/.test(name)) return "dart";
   if (/\.exs$/.test(name)) return "elixir";
+  if (/\.escript$/.test(name)) return "escript";
   if (/\.(scala|sc)$/.test(name)) return "scala";
   if (!name.includes(".") && shebang(content)) return "shebang";
   return null;
@@ -310,6 +314,8 @@ export function toolsFor(lang: ScriptLanguage, content?: string): string[] {
       return ["dart"];
     case "elixir":
       return ["elixir"];
+    case "escript":
+      return ["escript"];
     case "scala":
       return ["scala-cli"];
   }
@@ -335,6 +341,7 @@ const INSTALL: Record<string, string> = {
   cpp: "Install a C++ compiler: `xcode-select --install` (clang++) or `brew install gcc`.",
   dart: "Install the Dart SDK (`brew install dart-sdk`).",
   elixir: "Install Elixir (`brew install elixir`).",
+  escript: "Install Erlang/OTP (`brew install erlang`).",
   scala: "Install Scala CLI (`brew install Virtuslab/scala-cli/scala-cli`).",
   shell: "Install the shell named in the script's #! line.",
   shebang: "Install the interpreter named in the script's #! line.",
@@ -573,7 +580,14 @@ function compiled(
       : lang === "kotlin"
         ? // The jar's manifest names the file's main class (`HiKt`, `pkg.HiKt`).
           ["-include-runtime", "-d", out, s.arg]
-        : ["-g", ...(lang === "cpp" ? ["-std=c++17"] : []), "-o", out, s.arg];
+        : [
+            "-g",
+            ...(lang === "cpp" ? ["-std=c++17"] : []),
+            ...(env.macosSysroot ? ["-isysroot", env.macosSysroot] : []),
+            "-o",
+            out,
+            s.arg,
+          ];
   const build = `${mkdirLine(dir, win)} && ${shellLine([compiler.command, ...flags], win)}`;
   const runArgs = test?.filter ?? [];
   const run = lang === "kotlin" ? [java!.command, "-jar", out] : [out, ...runArgs];
@@ -614,11 +628,11 @@ function javaFile(input: ContextInput, env: ToolEnv, s: FileSite, mainClass?: st
     config: fileConfig(s, "java-file", java.command, [s.arg], "java-debug"),
   };
   if (input.content === undefined) return source;
-  const first = firstTopLevelType(input.content);
-  const mains = scanJvmTargets(input.content, s.idPath, false)
-    .filter((t) => t.kind === "main")
-    .map((t) => t.className);
+  const targets = scanJvmTargets(input.content, s.idPath, false).filter((t) => t.kind === "main");
+  const mains = targets.map((t) => t.className);
   const stem = stemOf(s.file);
+  // A compact source file's implicit class is the one the source launcher runs.
+  const first = targets.some((t) => t.compact) ? stem : firstTopLevelType(input.content);
   const fileMain =
     mains.find((c) => c === first) ?? mains.find((c) => c.slice(c.lastIndexOf(".") + 1) === stem) ?? mains[0];
   const launch = mainClass ?? fileMain;
@@ -902,6 +916,7 @@ export function produceFile(input: ContextInput, env: ToolEnv): Produced | null 
     case "lua":
     case "swift":
     case "elixir":
+    case "escript":
       return simple(lang, s, env, lang, () => [s.arg]);
     case "r":
       return simple(lang, s, env, "r", () => [s.arg]);

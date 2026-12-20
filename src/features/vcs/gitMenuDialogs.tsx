@@ -1,7 +1,7 @@
 /** Git menu dialogs: Pull…, Merge…, Rebase…, Manage Remotes… and Worktrees. */
 import { useEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
-import type { Branch, MergeOptions, Remote, Worktree } from "@/bindings";
+import type { Branch, BranchInfo, MergeOptions, Remote, Worktree } from "@/bindings";
 import { executeAction } from "@/platform/actions";
 import { call, commands } from "@/platform/ipc";
 import { notifications } from "@/workbench/contributions";
@@ -126,15 +126,55 @@ export function showPullDialog() {
   openDialog((close) => <PullDialog onClose={close} />);
 }
 
+/** IDEA's Git Root choice: shown only when the project holds several repositories. */
+export function RepoPicker({ repo, onChange }: { repo: string | null; onChange: (root: string) => void }) {
+  const [roots] = useState(() => useVcs.getState().roots);
+  if (roots.length < 2) return null;
+  return (
+    <Select
+      aria-label="Repository"
+      value={repo ?? roots[0] ?? null}
+      options={roots.map((root) => ({ value: root, label: repoName(root), verbatim: true }))}
+      onChange={onChange}
+    />
+  );
+}
+
+/** The repository's branch info: the store's for the selected repository, else read from git. */
+function useBranchInfo(repo: string | null) {
+  const [initial] = useState(() => ({ repo: currentRepo(), info: useVcs.getState().branch }));
+  const [loaded, setLoaded] = useState<{ repo: string | null; info: BranchInfo | null } | null>(null);
+  useEffect(() => {
+    if (repo === initial.repo) return;
+    let live = true;
+    void call(commands.vcsBranchInfo(repo))
+      .then((info) => live && setLoaded({ repo, info }))
+      .catch(() => live && setLoaded({ repo, info: null }));
+    return () => {
+      live = false;
+    };
+  }, [repo, initial.repo]);
+  if (repo === initial.repo) return initial.info;
+  return loaded?.repo === repo ? loaded.info : null;
+}
+
 function PullDialog({ onClose }: { onClose: () => void }) {
-  const [repo] = useState(currentRepo);
-  const [info] = useState(() => useVcs.getState().branch);
+  const [repo, setRepo] = useState(currentRepo);
+  const info = useBranchInfo(repo);
   const branches = useBranches(repo);
   const [remotes, setRemotes] = useState<Remote[] | null>(null);
   const [remote, setRemote] = useState<string | null>(null);
   const [chosenBranch, setBranch] = useState<string | null>(null);
   const [rebase, setRebase] = useState(false);
   const [flags, setFlags] = useState<Set<MergeFlag>>(() => new Set());
+
+  const chooseRepo = (root: string) => {
+    if (root === repo) return;
+    setRepo(root);
+    setRemotes(null);
+    setRemote(null);
+    setBranch(null);
+  };
 
   useEffect(() => {
     let alive = true;
@@ -149,7 +189,7 @@ function PullDialog({ onClose }: { onClose: () => void }) {
     return () => {
       alive = false;
     };
-  }, [info?.upstream]);
+  }, [repo, info?.upstream]);
 
   const remoteBranches = useMemo(() => (remote ? remoteBranchesOf(branches, remote) : []), [branches, remote]);
   // Default: the upstream's branch, else the same name as the current branch.
@@ -192,11 +232,15 @@ function PullDialog({ onClose }: { onClose: () => void }) {
     >
       <div className={styles.form}>
         {remotes && !remotes.length ? (
-          <div className={styles.hint}>
-            <T>No remotes are configured. Add one with Git › Manage Remotes….</T>
-          </div>
+          <>
+            <RepoPicker repo={repo} onChange={chooseRepo} />
+            <div className={styles.hint}>
+              <T>No remotes are configured. Add one with Git › Manage Remotes….</T>
+            </div>
+          </>
         ) : (
           <div className={styles.fieldRow}>
+            <RepoPicker repo={repo} onChange={chooseRepo} />
             <Select
               aria-label="Remote"
               value={remote}
@@ -233,8 +277,8 @@ export function showMergeDialog() {
 }
 
 function MergeDialog({ onClose }: { onClose: () => void }) {
-  const [repo] = useState(currentRepo);
-  const [head] = useState(() => useVcs.getState().branch?.head ?? null);
+  const [repo, setRepo] = useState(currentRepo);
+  const head = useBranchInfo(repo)?.head ?? null;
   const branches = useBranches(repo);
   const [branch, setBranch] = useState<string | null>(null);
   const [flags, setFlags] = useState<Set<MergeFlag>>(() => new Set());
@@ -244,6 +288,12 @@ function MergeDialog({ onClose }: { onClose: () => void }) {
     () => [...branchOptions(sortLocal(branches).filter((b) => !b.current)), ...branchOptions(sortRemote(branches))],
     [branches],
   );
+
+  const chooseRepo = (root: string) => {
+    if (root === repo) return;
+    setRepo(root);
+    setBranch(null);
+  };
 
   const run = async () => {
     if (!branch) return;
@@ -270,6 +320,7 @@ function MergeDialog({ onClose }: { onClose: () => void }) {
       ]}
     >
       <div className={styles.form}>
+        <RepoPicker repo={repo} onChange={chooseRepo} />
         <div className={styles.fieldLabel}>
           <T>Branch to merge:</T>
         </div>
@@ -305,8 +356,8 @@ export function showRebaseDialog() {
 }
 
 function RebaseDialog({ onClose }: { onClose: () => void }) {
-  const [repo] = useState(currentRepo);
-  const [head] = useState(() => useVcs.getState().branch?.head ?? null);
+  const [repo, setRepo] = useState(currentRepo);
+  const head = useBranchInfo(repo)?.head ?? null;
   const branches = useBranches(repo);
   const [upstream, setUpstream] = useState<string | null>(null);
   const [useOnto, setUseOnto] = useState(false);
@@ -318,6 +369,13 @@ function RebaseDialog({ onClose }: { onClose: () => void }) {
     [branches],
   );
   const ready = !!upstream && (!useOnto || !!onto);
+
+  const chooseRepo = (root: string) => {
+    if (root === repo) return;
+    setRepo(root);
+    setUpstream(null);
+    setOnto(null);
+  };
 
   const run = async () => {
     if (!upstream) return;
@@ -352,6 +410,7 @@ function RebaseDialog({ onClose }: { onClose: () => void }) {
       ]}
     >
       <div className={styles.form}>
+        <RepoPicker repo={repo} onChange={chooseRepo} />
         <div className={styles.fieldLabel}>
           {useOnto ? tx`Rebase commits of ${head ?? "HEAD"} not on:` : `Rebase ${head ?? "HEAD"} onto:`}
         </div>
@@ -392,7 +451,25 @@ export function showManageRemotes() {
 }
 
 function RemotesDialog({ onClose }: { onClose: () => void }) {
-  const [repo] = useState(currentRepo);
+  const [repo, setRepo] = useState(currentRepo);
+  return (
+    <Dialog
+      open
+      title="Git Remotes"
+      onClose={onClose}
+      width={560}
+      buttons={[{ label: "OK", role: "default", autoFocus: true, onClick: onClose }]}
+    >
+      <div className={styles.form}>
+        <RepoPicker repo={repo} onChange={setRepo} />
+        {/* Keyed: picking another repository starts a fresh list, so answers for the previous one are dropped. */}
+        <RemotesList key={repo} repo={repo} />
+      </div>
+    </Dialog>
+  );
+}
+
+function RemotesList({ repo }: { repo: string | null }) {
   const [remotes, setRemotes] = useState<Remote[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -446,49 +523,35 @@ function RemotesDialog({ onClose }: { onClose: () => void }) {
   const current = remotes.find((r) => r.name === selected);
 
   return (
-    <Dialog
-      open
-      title="Git Remotes"
-      onClose={onClose}
-      width={560}
-      buttons={[{ label: "OK", role: "default", autoFocus: true, onClick: onClose }]}
-    >
-      <div className={styles.form}>
-        <div className={styles.manageBar} role="toolbar" aria-label={tx("Remotes")}>
-          <IconButton icon="plus" title="Add Remote…" size="small" onClick={() => edit()} />
-          <IconButton
-            icon="minus"
-            title="Remove Remote"
-            size="small"
-            disabled={!current}
-            onClick={() => void remove()}
-          />
-          <IconButton icon="edit" title="Edit Remote…" size="small" disabled={!current} onClick={() => edit(current)} />
-        </div>
-        <div className={styles.choiceList} role="listbox" aria-label={tx("Remotes")}>
-          {!remotes.length && (
-            <div className={styles.empty}>
-              <T>No remotes</T>
-            </div>
-          )}
-          {remotes.map((r) => (
-            <button
-              key={r.name}
-              type="button"
-              role="option"
-              aria-selected={r.name === selected}
-              className={clsx(styles.manageRow, r.name === selected && styles.manageRowSelected)}
-              onClick={() => setSelected(r.name)}
-              onDoubleClick={() => edit(r)}
-            >
-              <span className={styles.fileName}>{r.name}</span>
-              <span className={clsx(styles.fileDir, styles.mono)}>{r.url}</span>
-            </button>
-          ))}
-        </div>
-        {error && <div className={styles.error}>{error}</div>}
+    <>
+      <div className={styles.manageBar} role="toolbar" aria-label={tx("Remotes")}>
+        <IconButton icon="plus" title="Add Remote…" size="small" onClick={() => edit()} />
+        <IconButton icon="minus" title="Remove Remote" size="small" disabled={!current} onClick={() => void remove()} />
+        <IconButton icon="edit" title="Edit Remote…" size="small" disabled={!current} onClick={() => edit(current)} />
       </div>
-    </Dialog>
+      <div className={styles.choiceList} role="listbox" aria-label={tx("Remotes")}>
+        {!remotes.length && (
+          <div className={styles.empty}>
+            <T>No remotes</T>
+          </div>
+        )}
+        {remotes.map((r) => (
+          <button
+            key={r.name}
+            type="button"
+            role="option"
+            aria-selected={r.name === selected}
+            className={clsx(styles.manageRow, r.name === selected && styles.manageRowSelected)}
+            onClick={() => setSelected(r.name)}
+            onDoubleClick={() => edit(r)}
+          >
+            <span className={styles.fileName}>{r.name}</span>
+            <span className={clsx(styles.fileDir, styles.mono)}>{r.url}</span>
+          </button>
+        ))}
+      </div>
+      {error && <div className={styles.error}>{error}</div>}
+    </>
   );
 }
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { EditorSelection, EditorState, type Extension } from "@codemirror/state";
+import { Compartment, EditorSelection, EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { codeFolding, foldEffect, foldService, foldedRanges, indentService, indentUnit } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
@@ -66,7 +66,11 @@ function show(view: EditorView): string {
 }
 
 const javascript = await languages.find((l) => l.name === "JavaScript")!.load();
+const typescript = await languages.find((l) => l.name === "TypeScript")!.load();
+const java = await languages.find((l) => l.name === "Java")!.load();
+const rust = await languages.find((l) => l.name === "Rust")!.load();
 const yaml = await languages.find((l) => l.name === "YAML")!.load();
+const goLang = await languages.find((l) => l.name === "Go")!.load();
 
 describe("Move Statement", () => {
   it("moves a multi-line statement as a whole, never one of its lines", () => {
@@ -94,10 +98,134 @@ describe("Move Statement", () => {
     expect(v.state.doc.toString()).toBe("function f() {\n  a();\n}\nb();");
   });
 
+  it("moves a Go switch case with its whole body past the neighbouring case", () => {
+    const go = make(
+      "func f(n int) int {\n\tswitch n {\n\tcase 0:\n\t\treturn 0\n\tca|se 1:\n\t\tv := 1\n\t\treturn v\n\tdefault:\n\t\treturn -1\n\t}\n}",
+      goLang,
+    );
+    moveStatementUp(go);
+    expect(show(go)).toBe(
+      "func f(n int) int {\n\tswitch n {\n\tca|se 1:\n\t\tv := 1\n\t\treturn v\n\tcase 0:\n\t\treturn 0\n\tdefault:\n\t\treturn -1\n\t}\n}",
+    );
+    moveStatementUp(go);
+    expect(go.state.doc.toString()).toContain("switch n {\n\tcase 1:\n\t\tv := 1");
+    moveStatementDown(go);
+    moveStatementDown(go);
+    expect(show(go)).toBe(
+      "func f(n int) int {\n\tswitch n {\n\tcase 0:\n\t\treturn 0\n\tdefault:\n\t\treturn -1\n\tca|se 1:\n\t\tv := 1\n\t\treturn v\n\t}\n}",
+    );
+    moveStatementDown(go);
+    expect(go.state.doc.toString()).toContain("\t\treturn v\n\t}\n}");
+  });
+
+  it("moves a JavaScript case with its stacked labels and blank line kept between branches", () => {
+    const v = make("switch (x) {\n  case 1:\n    a();\n    break;\n\n  case 2:\n  |case 3:\n    b();\n}", javascript);
+    moveStatementUp(v);
+    expect(v.state.doc.toString()).toBe(
+      "switch (x) {\n  case 2:\n  case 3:\n    b();\n\n  case 1:\n    a();\n    break;\n}",
+    );
+  });
+
   it("passes a neighbouring function as a whole", () => {
     const v = make("|a();\nfunction f() {\n  b();\n}", javascript);
     moveStatementDown(v);
     expect(v.state.doc.toString()).toBe("function f() {\n  b();\n}\na();");
+    moveStatementUp(v);
+    expect(show(v)).toBe("|a();\nfunction f() {\n  b();\n}");
+  });
+
+  it("moves a method up past the previous one, over a blank line first", () => {
+    const v = make(
+      "class E {\n  // a\n  a() {\n    x();\n  }\n\n  // b\n  public |b() {\n    y();\n  }\n}",
+      typescript,
+    );
+    moveStatementUp(v);
+    expect(show(v)).toBe("class E {\n  // a\n  a() {\n    x();\n  }\n  // b\n  public |b() {\n    y();\n  }\n\n}");
+    moveStatementUp(v);
+    const first = "class E {\n  // b\n  public |b() {\n    y();\n  }\n  // a\n  a() {\n    x();\n  }\n\n}";
+    expect(show(v)).toBe(first);
+    moveStatementUp(v);
+    expect(show(v)).toBe(first);
+  });
+
+  it("moves a method down past the next one together with its Javadoc", () => {
+    const v = make(
+      "class A {\n  void |a() {\n    x();\n  }\n\n  /**\n   * Doc.\n   */\n  @Override\n  void b() {\n    y();\n  }\n}",
+      java,
+    );
+    moveStatementDown(v);
+    moveStatementDown(v);
+    expect(show(v)).toBe(
+      "class A {\n\n  /**\n   * Doc.\n   */\n  @Override\n  void b() {\n    y();\n  }\n  void |a() {\n    x();\n  }\n}",
+    );
+  });
+
+  it("brings a method back up past one with a multi-line Javadoc", () => {
+    const text = "class A {\n  void |a() {}\n  /**\n   * Doc B.\n   */\n  void b() {}\n}";
+    const v = make(text, java);
+    moveStatementDown(v);
+    expect(show(v)).toBe("class A {\n  /**\n   * Doc B.\n   */\n  void b() {}\n  void |a() {}\n}");
+    moveStatementUp(v);
+    expect(show(v)).toBe(text);
+  });
+
+  it("moves a method with a multi-line Javadoc up as a whole", () => {
+    const v = make("class A {\n  void a() {}\n  /**\n   * Doc B.\n   */\n  void |b() {}\n}", java);
+    moveStatementUp(v);
+    expect(show(v)).toBe("class A {\n  /**\n   * Doc B.\n   */\n  void |b() {}\n  void a() {}\n}");
+  });
+
+  it("moves up past a method whose Javadoc shares its line with another comment", () => {
+    const v = make("class A {\n  /** Doc B. */ // note\n  void b() {}\n  void |a() {}\n}", java);
+    moveStatementUp(v);
+    expect(show(v)).toBe("class A {\n  void |a() {}\n  /** Doc B. */ // note\n  void b() {}\n}");
+  });
+
+  it("moves down past a Javadoc split from its method by a blank line as a step of its own", () => {
+    const v = make("class A {\n  void |a() {}\n  /** Doc B. */\n\n  void b() {}\n}", java);
+    moveStatementDown(v);
+    expect(show(v)).toBe("class A {\n  /** Doc B. */\n  void |a() {}\n\n  void b() {}\n}");
+  });
+
+  it("moves a method down past one with a Java `/***` Javadoc", () => {
+    const v = make("class A {\n  void |a() {}\n  /*** Doc B. */\n  void b() {}\n}", java);
+    moveStatementDown(v);
+    expect(show(v)).toBe("class A {\n  /*** Doc B. */\n  void b() {}\n  void |a() {}\n}");
+  });
+
+  it("leaves a Rust `/*! */` crate doc at the top when moving the first function down", () => {
+    const v = make("/*!\n * Crate docs.\n */\nfn |a() {}\nfn b() {}", rust);
+    moveStatementDown(v);
+    expect(show(v)).toBe("/*!\n * Crate docs.\n */\nfn b() {}\nfn |a() {}");
+  });
+
+  it("moves a method down past one whose multi-line Javadoc ends with a `//` comment", () => {
+    const v = make(
+      "class A {\n  void |a() {}\n  /**\n   * Doc B.\n\n   * More.\n   */ // note\n  void b() {}\n}",
+      java,
+    );
+    moveStatementDown(v);
+    expect(show(v)).toBe(
+      "class A {\n  /**\n   * Doc B.\n\n   * More.\n   */ // note\n  void b() {}\n  void |a() {}\n}",
+    );
+  });
+
+  it("moves down past a Rust `/***` comment as a step of its own", () => {
+    const v = make("fn |a() {}\n/*** Section ***/\nfn b() {}", rust);
+    moveStatementDown(v);
+    expect(show(v)).toBe("/*** Section ***/\nfn |a() {}\nfn b() {}");
+  });
+
+  it("moves down past a `//` comment above the next method as a step of its own", () => {
+    const v = make("class E {\n  |a() {\n    x();\n  }\n  // b\n  /** Doc. */\n  b() {\n    y();\n  }\n}", typescript);
+    moveStatementDown(v);
+    expect(show(v)).toBe("class E {\n  // b\n  |a() {\n    x();\n  }\n  /** Doc. */\n  b() {\n    y();\n  }\n}");
+  });
+
+  it("still moves up into an `if` whose condition holds a function", () => {
+    const v = make("if (xs.some((x) => x)) {\n  a();\n}\n|b();", javascript);
+    moveStatementUp(v);
+    expect(show(v)).toBe("if (xs.some((x) => x)) {\n  a();\n  |b();\n}");
   });
 });
 
@@ -116,6 +244,22 @@ describe("occurrences", () => {
     expect(show(v)).toBe("[foo] [foo]bar foo");
   });
 
+  it("does not extend a selection into an overlapping match when wrapping", () => {
+    const v = make("ban[ana]");
+    expect(nextOccurrence(v)).toBe("notFound");
+    expect(nextOccurrence(v)).toBe("none");
+    expect(show(v)).toBe("ban[ana]");
+    v.dispatch(v.state.replaceSelection("X"));
+    expect(v.state.doc.toString()).toBe("banX");
+  });
+
+  it("still adds an adjacent match on wrap", () => {
+    const v = make("ana[ana]");
+    expect(nextOccurrence(v)).toBe("notFound");
+    expect(nextOccurrence(v)).toBe("added");
+    expect(show(v)).toBe("[ana][ana]");
+  });
+
   it("reports nothing found once, then searches from the top", () => {
     const v = make("foo x [foo]");
     expect(nextOccurrence(v)).toBe("notFound");
@@ -127,6 +271,34 @@ describe("occurrences", () => {
     const v = make("a|b abc ab");
     selectAllOccurrences(v);
     expect(show(v)).toBe("[ab] abc [ab]");
+  });
+
+  it("selects complete words containing supplementary letters from a caret", () => {
+    const v = make("𠮷|田 田 𠮷田");
+    selectAllOccurrences(v);
+    expect(show(v)).toBe("[𠮷田] 田 [𠮷田]");
+  });
+
+  it("selects the full word even from inside its first surrogate pair", () => {
+    const v = make("𠮷田 田 𠮷田");
+    v.dispatch({ selection: { anchor: 1 } });
+    expect(nextOccurrence(v)).toBe("selected");
+    expect(show(v)).toBe("[𠮷田] 田 𠮷田");
+    expect(nextOccurrence(v)).toBe("added");
+    expect(show(v)).toBe("[𠮷田] 田 [𠮷田]");
+  });
+
+  it("keeps a supplementary letter at the end of the word", () => {
+    const v = make("田|𠮷 田 田𠮷");
+    selectAllOccurrences(v);
+    expect(show(v)).toBe("[田𠮷] 田 [田𠮷]");
+  });
+
+  it("skips matches next to supplementary letters or digits but not emoji", () => {
+    const v = make("f|oo 𠮷foo foo𝟙 😀foo");
+    nextOccurrence(v);
+    nextOccurrence(v);
+    expect(show(v)).toBe("[foo] 𠮷foo foo𝟙 😀[foo]");
   });
 
   it("⌃⇧G keeps the whole-word run going", () => {
@@ -353,10 +525,52 @@ describe("overwrite mode", () => {
     type("XYZ");
     expect(show(v)).toBe("abXYZ|\nx");
   });
+
+  it("overwrites a whole surrogate pair after the caret", () => {
+    for (const [text, typed, after] of [
+      ["|😀b", "A", "A|b"],
+      ["|ab😀c", "XYZ", "XYZ|c"],
+      ["|是\u200D全角", "非", "非|\u200D全角"],
+      // A DOM change from 😀 to 🨀 arrives as the new high surrogate alone.
+      ["|😀b", "\ud83e", "\ud83e|\ude00b"],
+    ]) {
+      const v = make(text!, overwriteField);
+      toggleOverwrite(v);
+      v.state.facet(EditorView.inputHandler).some((h) => h(v, 0, 0, typed!, () => v.state.update({})));
+      expect(show(v)).toBe(after);
+    }
+    // A caret between the halves of a pair (Go to Line:Column can put it there) replaces nothing on its own.
+    const v = make("|😀b", overwriteField);
+    toggleOverwrite(v);
+    v.dispatch({ selection: { anchor: 1 } });
+    v.state.facet(EditorView.inputHandler).some((h) => h(v, 1, 1, "", () => v.state.update({})));
+    expect(v.state.doc.toString()).toBe("😀b");
+  });
 });
 
 describe("smooth caret", () => {
   const caret = (appearance: object) => caretExtension(validateEditorExtras({ appearance }));
+
+  /** A view with smooth movement on a 100px screen: jsdom has no layout, so every caret is on screen. */
+  const smoothCaret = (text = "ab|c") => {
+    const v = make(text, caret({ smoothCaretMovement: true }));
+    v.coordsAtPos = () => ({ left: 0, right: 0, top: 0, bottom: 10 });
+    v.scrollDOM.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100);
+    return v;
+  };
+  const measure = (v: EditorView) => (v as unknown as { measure(): void }).measure();
+  const glides = (v: EditorView) =>
+    v.scrollDOM.querySelector(".cm-cursorLayer")!.classList.contains("cm-openidea-caretGlide");
+  const pointer = (v: EditorView) => {
+    const win = v.dom.ownerDocument.defaultView!;
+    return {
+      press: (x = 0, y = 0) =>
+        v.dom.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, clientX: x, clientY: y })),
+      move: (x: number, y = 0) =>
+        win.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: x, clientY: y })),
+      release: () => win.dispatchEvent(new MouseEvent("mouseup", { bubbles: true })),
+    };
+  };
 
   it("marks the editor for smooth blinking and the chosen movement curve", () => {
     const v = make(
@@ -370,16 +584,112 @@ describe("smooth caret", () => {
   });
 
   it("glides selection-only moves and puts the caret in place at once when typing", () => {
-    const v = make("ab|c", caret({ smoothCaretMovement: true }));
-    const layer = v.scrollDOM.querySelector(".cm-cursorLayer")!;
-    const flush = () => (v as unknown as { measure(): void }).measure();
-    // jsdom has no layout: every caret is on screen.
+    const v = smoothCaret();
+    v.dispatch({ selection: { anchor: 1 } });
+    measure(v);
+    expect(glides(v)).toBe(true);
+    v.dispatch({ changes: { from: 1, insert: "x" }, selection: { anchor: 2 } });
+    expect(glides(v)).toBe(false);
+  });
+
+  it("glides a pointer selection that picks a range but not a drag", () => {
+    const v = smoothCaret();
+    const p = pointer(v);
+
+    p.press();
+    v.dispatch({ selection: { anchor: 0, head: 2 }, userEvent: "select.pointer" });
+    measure(v);
+    expect(glides(v)).toBe(true);
+    p.release();
+
+    p.press();
+    p.move(40);
+    v.dispatch({ selection: { anchor: 0, head: 2 }, userEvent: "select.pointer" });
+    measure(v);
+    expect(glides(v)).toBe(false);
+    p.release();
+
+    p.press();
+    p.release();
+    v.dispatch({ selection: { anchor: 1 }, userEvent: "select.pointer" });
+    measure(v);
+    expect(glides(v)).toBe(true);
+  });
+
+  it("cancels only the caret's movement transitions when a drag starts", () => {
+    const v = smoothCaret();
+    const p = pointer(v);
+    p.press();
+    v.dispatch({ selection: { anchor: 0 }, userEvent: "select.pointer" });
+    measure(v);
+    expect(glides(v)).toBe(true);
+
+    const caret = v.scrollDOM.querySelector(".cm-cursor") as HTMLElement;
+    const cancelled: string[] = [];
+    (caret as unknown as { getAnimations: () => Animation[] }).getAnimations = () => [
+      { transitionProperty: "left", cancel: () => cancelled.push("left") } as unknown as Animation,
+      { transitionProperty: "opacity", cancel: () => cancelled.push("opacity") } as unknown as Animation,
+      { animationName: "cm-blink2", cancel: () => cancelled.push("blink") } as unknown as Animation,
+    ];
+    p.move(40);
+    v.dispatch({ selection: { anchor: 0, head: 2 }, userEvent: "select.pointer" });
+    expect(cancelled).toEqual(["left"]);
+    expect(glides(v)).toBe(false);
+    p.release();
+  });
+
+  it("clears the glide when the caret extension is reconfigured away", () => {
+    const slot = new Compartment();
+    const v = make("ab|c", slot.of(caret({ smoothCaretMovement: true })));
     v.coordsAtPos = () => ({ left: 0, right: 0, top: 0, bottom: 10 });
     v.scrollDOM.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100);
+    const layer = v.scrollDOM.querySelector(".cm-cursorLayer")!;
     v.dispatch({ selection: { anchor: 1 } });
-    flush();
-    expect(layer.classList.contains("cm-openidea-caretGlide")).toBe(true);
-    v.dispatch({ changes: { from: 1, insert: "x" }, selection: { anchor: 2 } });
+    measure(v);
+    expect(glides(v)).toBe(true);
+    v.dispatch({ effects: slot.reconfigure([]) });
     expect(layer.classList.contains("cm-openidea-caretGlide")).toBe(false);
+  });
+
+  it("keeps the caret in place when a drag starts before the click's measure runs", () => {
+    const v = smoothCaret();
+    const p = pointer(v);
+    p.press();
+    v.dispatch({ selection: { anchor: 0 }, userEvent: "select.pointer" });
+    p.move(40);
+    v.dispatch({ selection: { anchor: 0, head: 2 }, userEvent: "select.pointer" });
+    measure(v);
+    expect(glides(v)).toBe(false);
+    p.release();
+  });
+
+  it("keeps the caret with the pointer when a drag empties the selection or selects zero-width lines", () => {
+    const v = smoothCaret();
+    const p = pointer(v);
+    p.press();
+    p.move(40);
+    v.dispatch({ selection: { anchor: 0, head: 2 }, userEvent: "select.pointer" });
+    v.dispatch({ selection: { anchor: 1 }, userEvent: "select.pointer" });
+    measure(v);
+    expect(v.state.selection.main.empty).toBe(true);
+    expect(glides(v)).toBe(false);
+    p.release();
+
+    // Two empty ranges: the range count stays the same, so only the drag can stop the glide.
+    const block = smoothCaret("|a|bc");
+    const q = pointer(block);
+    block.dispatch({ selection: EditorSelection.create([EditorSelection.cursor(1), EditorSelection.cursor(2)], 0) });
+    measure(block);
+    expect(glides(block)).toBe(true);
+    q.press();
+    q.move(40);
+    block.dispatch({
+      selection: EditorSelection.create([EditorSelection.cursor(2), EditorSelection.cursor(3)], 0),
+      userEvent: "select.pointer",
+    });
+    measure(block);
+    expect(block.state.selection.ranges.every((r) => r.empty)).toBe(true);
+    expect(glides(block)).toBe(false);
+    q.release();
   });
 });

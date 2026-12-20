@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { RunConfig } from "@/platform/ipc";
+import { usePlatform } from "@/platform/platformInfo";
 import { debugUnsupportedReason, launchConfigFor } from "../launch";
 
 const rc = (p: Partial<RunConfig>): RunConfig => ({
@@ -17,6 +18,10 @@ const rc = (p: Partial<RunConfig>): RunConfig => ({
 });
 
 const extra = (l: { extraJson: string | null } | null) => JSON.parse(l?.extraJson ?? "{}");
+
+const originalPlatform = usePlatform.getState();
+beforeEach(() => usePlatform.setState({ os: "linux" }));
+afterEach(() => usePlatform.setState(originalPlatform));
 
 describe("run config → launch config", () => {
   it("returns null without an adapter", () => {
@@ -50,6 +55,26 @@ describe("run config → launch config", () => {
       runtimeArgs: [...xdebug, "-dmemory_limit=1G"],
       runtimeExecutable: "/usr/bin/php8.4",
     });
+    // PHP's own web server (Symfony): an option's value is not the script, and there is none.
+    const server = launchConfigFor(
+      rc({ kind: "php", command: "php", args: ["-S", "127.0.0.1:8000", "-t", "public"], debugAdapter: "php-debug" }),
+      "/app",
+      "/opt/php@8.3/bin/php",
+    )!;
+    expect(server).toMatchObject({ adapter: "php-debug", program: "", args: [], cwd: "/app" });
+    expect(extra(server).runtimeArgs).toEqual([...xdebug, "-S", "127.0.0.1:8000", "-t", "public"]);
+    // … and with a router script, that is the program.
+    const router = launchConfigFor(
+      rc({
+        kind: "php",
+        command: "php",
+        args: ["-S", "127.0.0.1:8000", "public/router.php"],
+        debugAdapter: "php-debug",
+      }),
+      "/app",
+    )!;
+    expect(router).toMatchObject({ program: "/app/public/router.php", args: [] });
+    expect(extra(router).runtimeArgs).toEqual([...xdebug, "-S", "127.0.0.1:8000"]);
     // PHPUnit runs its script directly; without a PHP in Settings, php-debug uses the `php` on PATH.
     const unit = launchConfigFor(
       rc({ kind: "phpunit", command: "vendor/bin/phpunit", args: ["--filter", "testA"], debugAdapter: "php-debug" }),
@@ -134,6 +159,49 @@ describe("run config → launch config", () => {
 
     const django = debug("pdm", ["run", "python", "manage.py", "runserver"]);
     expect(extra(django)).toMatchObject({ django: true, python: ["pdm", "run", "python"] });
+
+    // The manager's own options stay with it; `uv run app.py` / `-m app` start Python directly (#5874).
+    const withOptions = debug("uv", ["run", "--with", "rich", "--no-sync", "main.py", "-v"]);
+    expect(withOptions.program).toBe("/p/main.py");
+    expect(withOptions.args).toEqual(["-v"]);
+    expect(extra(withOptions)).toMatchObject({ python: ["uv", "run", "--with", "rich", "--no-sync", "python"] });
+    expect(extra(withOptions).module).toBeUndefined();
+    const member = debug("uv", ["run", "--project", "member", "--module", "app", "x"]);
+    expect(extra(member)).toMatchObject({ module: "app", python: ["uv", "run", "--project", "member", "python"] });
+    expect(member.args).toEqual(["x"]);
+    const toolWithOptions = debug("uv", ["run", "--frozen", "pytest", "-x"]);
+    expect(extra(toolWithOptions)).toMatchObject({ module: "pytest", python: ["uv", "run", "--frozen", "python"] });
+    expect(toolWithOptions.args).toEqual(["-x"]);
+  });
+
+  it("debugpy: Windows falls back to python, not the python3 Store alias", () => {
+    usePlatform.setState({ os: "windows" });
+    const globalPytest = launchConfigFor(rc({ kind: "pytest", command: "pytest", debugAdapter: "debugpy" }), "/p")!;
+    expect(extra(globalPytest).python).toBe("python");
+
+    const uv = launchConfigFor(
+      rc({ kind: "python", command: "uv", args: ["run", "python", "main.py"], debugAdapter: "debugpy" }),
+      "/p",
+    )!;
+    expect(extra(uv)).toMatchObject({ python: ["uv", "run", "python"], debugLauncherPython: "python" });
+  });
+
+  it("debugpy: a Windows venv interpreter or tool path debugs with that interpreter", () => {
+    usePlatform.setState({ os: "windows" });
+    const venv = "C:\\work\\app\\.venv\\Scripts\\";
+    const script = launchConfigFor(
+      rc({ kind: "python", command: `${venv}python.exe`, args: ["main.py"], debugAdapter: "debugpy" }),
+      "C:/work/app",
+    )!;
+    expect(extra(script).python).toBe(`${venv}python.exe`);
+    expect(extra(script).module).toBeUndefined();
+    expect(script.program).toBe("C:/work/app/main.py");
+
+    const pytest = launchConfigFor(
+      rc({ kind: "pytest", command: `${venv}pytest.exe`, args: ["-x"], debugAdapter: "debugpy" }),
+      "C:/work/app",
+    )!;
+    expect(extra(pytest)).toMatchObject({ module: "pytest", python: `${venv}python.exe` });
   });
 
   it("js-debug: npm scripts run through the package manager, node scripts directly", () => {

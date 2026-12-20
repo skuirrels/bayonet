@@ -95,6 +95,26 @@ describe("terminal links", () => {
     expect(loc("D:/p/a/b.ts:4")).toEqual([["D:/p/a/b.ts:4", "D:/p/a/b.ts", 4, undefined]]);
   });
 
+  it("keeps non-ASCII folder and file names in file locations", () => {
+    const loc = (text: string) =>
+      findTerminalLinks(text).map((l) => (l.kind === "file" ? [l.text, l.path, l.line, l.col] : l.text));
+    expect(loc("error at src/组件/App.tsx:12:5")).toEqual([["src/组件/App.tsx:12:5", "src/组件/App.tsx", 12, 5]]);
+    expect(loc("/home/me/проект/main.go:3")).toEqual([
+      ["/home/me/проект/main.go:3", "/home/me/проект/main.go", 3, undefined],
+    ]);
+    expect(loc("C:\\Users\\José\\app\\index.js:7:1")).toEqual([
+      ["C:\\Users\\José\\app\\index.js:7:1", "C:\\Users\\José\\app\\index.js", 7, 1],
+    ]);
+    expect(loc("~/项目/a.py:3")).toEqual([["~/项目/a.py:3", "~/项目/a.py", 3, undefined]]);
+    expect(loc("「docs/说明.md:8」")).toEqual([["docs/说明.md:8", "docs/说明.md", 8, undefined]]);
+    // The first name stays ASCII: CJK text runs into a path without a space.
+    expect(loc("在src/a.ts:3行")).toEqual([["src/a.ts:3", "src/a.ts", 3, undefined]]);
+    expect(loc("ファイルsrc/main.ts:10でエラー")).toEqual([["src/main.ts:10", "src/main.ts", 10, undefined]]);
+    expect(loc("见main.go:12")).toEqual([["main.go:12", "main.go", 12, undefined]]);
+    expect(loc("①src/a.ts:1")).toEqual([["src/a.ts:1", "src/a.ts", 1, undefined]]);
+    expect(loc("错误：src/a.ts:3，请检查")).toEqual([["src/a.ts:3", "src/a.ts", 3, undefined]]);
+  });
+
   it("ignores plain numbers and URL ports", () => {
     expect(findTerminalLinks("12:30 http://localhost:3000").map((l) => l.kind)).toEqual(["url"]);
   });
@@ -222,6 +242,23 @@ describe("terminal keys", () => {
     expect(terminalKeyAction(key({ key: "a" }), false)).toEqual({ kind: "pass" });
   });
 
+  it("sends Shift+Enter as Esc+Return, a newline for Claude Code instead of submitting", () => {
+    expect(terminalKeyAction(key({ key: "Enter", code: "Enter", shiftKey: true }), false)).toEqual({
+      kind: "send",
+      data: "\x1b\r",
+    });
+    expect(terminalKeyAction(key({ key: "Enter", code: "NumpadEnter", shiftKey: true }), true)).toEqual({
+      kind: "send",
+      data: "\x1b\r",
+    });
+    expect(terminalKeyAction(key({ key: "Enter", code: "Enter" }), false)).toEqual({ kind: "pass" });
+    for (const mod of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+      expect(terminalKeyAction(key({ key: "Enter", code: "Enter", shiftKey: true, ...mod }), false)).toEqual({
+        kind: "pass",
+      });
+    }
+  });
+
   it("clears a selection with Escape before sending it", () => {
     expect(terminalKeyAction(key({ key: "Escape" }), true)).toEqual({ kind: "clearSelection" });
     expect(terminalKeyAction(key({ key: "Escape", shiftKey: true }), true)).toEqual({ kind: "send", data: "\x1b" });
@@ -322,7 +359,7 @@ describe("terminalFont", () => {
     columnWidth: 1,
   };
   const editor = { fontFamily: "JetBrains Mono", fontSize: 10, lineHeight: 12 };
-  const head = (family: string) => family.slice(0, family.indexOf('"Symbols Nerd Font Mono"'));
+  const head = (family: string) => family.slice(0, family.indexOf('"Symbols Nerd Font"'));
 
   it.each([
     // #26: "Use editor font" with the default family must reach the bundled face, not the system monospace.
@@ -405,6 +442,12 @@ describe("terminalFont", () => {
   it("keeps the terminal's line height with Use editor font", () => {
     expect(terminalFont(t, { ...editor, lineHeight: 21 }, BASE).lineHeight).toBe(1);
     expect(terminalFont({ ...t, lineHeight: 1.2 }, editor, BASE).lineHeight).toBe(1.2);
+  });
+
+  it("prefers full-width Nerd Font fallbacks ahead of shrunk Mono variants", () => {
+    const { family } = terminalFont(t, editor, BASE);
+    expect(family.indexOf('"Symbols Nerd Font"')).toBeLessThan(family.indexOf('"Symbols Nerd Font Mono"'));
+    expect(family.indexOf('"JetBrainsMono Nerd Font"')).toBeLessThan(family.indexOf('"JetBrainsMono Nerd Font Mono"'));
   });
 
   it("turns the column width into letter spacing", () => {
