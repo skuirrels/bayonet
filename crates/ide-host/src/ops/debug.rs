@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub async fn debug_start(host: &Host, window: &str, config: LaunchConfig) -> IdeResult<DebugSessionId> {
     host.require_trust(window)?;
     let mut config = match_java_debug_encoding(config, cfg!(windows));
+    add_java_debug_auth(host, window, &mut config);
     if config.adapter == "debugpy"
         && config.request == "launch"
         && let Ok(project) = host.project(window)
@@ -93,6 +94,27 @@ pub async fn debug_start(host: &Host, window: &str, config: LaunchConfig) -> Ide
     let result = host.debugger.start_with(config, owner, custom).await;
     flush_output();
     result
+}
+
+/// java-debug 0.60.1+ authenticates each connection with the token jdtls handed out with the
+/// port; older java-debug hands out none and takes the connection as it is.
+fn add_java_debug_auth(host: &Host, window: &str, config: &mut LaunchConfig) {
+    if config.adapter != "java-debug" {
+        return;
+    }
+    let Some(serde_json::Value::Object(mut extra)) =
+        config.extra_json.as_deref().and_then(|e| serde_json::from_str(e).ok())
+    else {
+        return;
+    };
+    let port = extra.get("debugServer").and_then(|v| {
+        v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).and_then(|p| u16::try_from(p).ok())
+    });
+    let Some(token) = port.and_then(|port| host.project(window).ok()?.lsp.java_debug_server_token(port)) else {
+        return;
+    };
+    extra.insert(ide_dap::DEBUG_SERVER_PREAMBLE.into(), ide_lsp::jdtls::java_debug_auth_preamble(&token).into());
+    config.extra_json = Some(serde_json::Value::Object(extra).to_string());
 }
 
 /// A JVM launched by java-debug writes what java-debug decodes its output as
