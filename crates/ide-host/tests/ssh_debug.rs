@@ -144,6 +144,7 @@ async fn lists_processes_installs_the_debugger_and_starts_it_over_ssh() {
         cwd: std::env::temp_dir(),
         env: vec![("LOCAL_ONLY".into(), "1".into())],
         server_host: None,
+        server_preamble: None,
         connect: None,
         pinned: None,
         ssh: Some("box".into()),
