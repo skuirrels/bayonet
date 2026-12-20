@@ -8,6 +8,7 @@
 //! pinned versions and runs one language per job:
 //! `cargo test -p ide-host --test language_smoke -- --ignored --exact <language>`.
 
+use ide_core::event::ServerStatus;
 use ide_core::{ChangeSet, DocId, IdeEvent, Pos, Range, RequestId, TextChange};
 use ide_host::{Host, HostConfig, ops};
 use ide_lsp::types::{FormatOptions, GotoKind};
@@ -207,7 +208,20 @@ impl Smoke {
     fn fail(&self, check: &str, message: impl std::fmt::Display) -> ! {
         let servers = ops::lsp::lsp_servers(&self.host, WINDOW).unwrap_or_default();
         let servers: Vec<String> = servers.iter().map(|s| format!("{} ({:?})", s.name, s.status)).collect();
-        panic!("{} — {check}: {message}\nservers: {servers:?}", self.language)
+        // A crash's message carries the server's last stderr lines: the only clue from CI.
+        let crashes: Vec<String> = self
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                IdeEvent::LanguageServer { name, status: ServerStatus::Crashed, message: Some(m), .. } => {
+                    Some(format!("{name}: {m}"))
+                }
+                _ => None,
+            })
+            .collect();
+        panic!("{} — {check}: {message}\nservers: {servers:?}\ncrashes:\n{}", self.language, crashes.join("\n"))
     }
 
     /// Retries `f` until it succeeds (servers answer emptily while importing and indexing); on
