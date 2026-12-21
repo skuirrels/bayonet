@@ -42,6 +42,12 @@ describe("surround with entries", () => {
     ]);
   });
 
+  it("puts C# braces on their own line", () => {
+    const csharp = surroundersFor("csharp", { lines: true, inline: true });
+    expect(csharp.map((s) => s.description)).toEqual(expect.arrayContaining(["foreach", "using", "lock", "#region"]));
+    for (const s of csharp) expect(s.body, s.description).not.toMatch(/\S[ \t]*\{\n|\}[ \t]*(else|catch|finally)/);
+  });
+
   it("filters statement and expression surrounders by the selection", () => {
     const kinds = (lines: boolean, inline: boolean) =>
       new Set(surroundersFor("typescript", { lines, inline }).map((s) => s.kind));
