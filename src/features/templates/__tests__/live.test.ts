@@ -237,6 +237,8 @@ describe("expansion", () => {
   it("writes C# with braces on their own line", () => {
     const cs = (abbrev: string) => BUILTIN_TEMPLATES.find((t) => t.id === `cs.${abbrev}`)!;
     expect(expandTemplate(cs("foreach")).preview).toBe("foreach (var item in )\n{\n\t\n}");
+    // The modifier before the keyword stays the user's.
+    for (const a of ["class", "interface", "struct", "record", "enum"]) expect(cs(a).body.startsWith(a)).toBe(true);
     expect(expandTemplate(cs("prop")).preview).toBe("public int Name { get; set; }");
     expect(expandTemplate(cs("ctor"), { fns: { className: () => "Greeter" } }).snippet).toBe(
       "public Greeter(${1})\n\\{\n\t${0}\n\\}",
@@ -299,9 +301,14 @@ describe("editor context", () => {
   });
 
   it("names a C# type after its declaration, not a comment", async () => {
-    const at = async (doc: string) => enclosingName(await stateFor("C#", doc), doc.length, "class");
+    const at = async (doc: string) => enclosingName(await stateFor("C#", doc), doc.length, "class", "csharp");
     expect(await at("public sealed class Greeter\n{\n    ")).toBe("Greeter");
     expect(await at("class Greeter\n{\n    // the class that greets\n    ")).toBe("Greeter");
+    expect(await at('class Cart\n{\n    enum Status { Open }\n    string s = "}";\n    ')).toBe("Cart");
+    expect(await at("class Cart\n{\n    record Line(int Count);\n    ")).toBe("Cart");
+    expect(await at("class Form1(object gate)\n{\n    void F(object sender) { }\n    ")).toBe("Form1");
+    expect(await at("class Repo<T, U> where T : class where U : struct\n{\n    ")).toBe("Repo");
+    expect(await at('class A\n{\n    string s = "a class of things" + ')).toBe("A");
     expect(await at("public record struct Point(int X)\n{\n    ")).toBe("Point");
   });
 
@@ -322,7 +329,12 @@ describe("editor context", () => {
     expect(suggestVariableName("fetchUsers()", "typescript")).toBe("fetchUsers");
     expect(suggestVariableName("42", "typescript")).toBe("value");
     expect(suggestVariableName("await _users.GetUserAsync(id)", "csharp")).toBe("user");
-    expect(suggestVariableName("items.Where(x => x.Ok).ToList()", "csharp")).toBe("items");
+    expect(suggestVariableName("_items.Where(x => x.Ok).ToList()", "csharp")).toBe("items");
+    // Never the variable the expression reads.
+    expect(suggestVariableName("items.Where(x => x.Ok).ToList()", "csharp")).toBe("itemsList");
+    expect(suggestVariableName("user.Value", "csharp")).toBe("userValue");
+    expect(suggestVariableName("items.First()", "csharp")).toBe("result");
+    expect(suggestVariableName("a == b", "csharp")).toBe("result");
     expect(suggestVariableName("new List<int>()", "csharp")).toBe("list");
     expect(suggestVariableName("row.String", "csharp")).toBe("stringValue");
     expect(suggestVariableName("42", "csharp")).toBe("value");

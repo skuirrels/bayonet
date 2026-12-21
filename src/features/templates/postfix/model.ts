@@ -401,7 +401,7 @@ const csharp = set(
     {
       key: "try",
       description: "try { expr } catch",
-      body: "try\n{\n\t$EXPR$;$END$\n}\ncatch (Exception e)\n{\n\tthrow;\n}",
+      body: "try\n{\n\t$EXPR$;$END$\n}\ncatch (Exception)\n{\n\tthrow;\n}",
       statement: true,
     },
     { key: "throw", description: "throw expr;", body: "throw $EXPR$;$END$", statement: true },
@@ -502,6 +502,16 @@ function skipStringBack(text: string, end: number): number {
   return -1;
 }
 
+const CSHARP_LITERAL = /\$*"""[^]*?"""|\$?@\$?"(?:""|[^"])*"|\$?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
+
+/** Start of the C# string ending at `end`: a verbatim one holds `""`, so only reading forwards finds it. */
+function csharpStringStart(text: string, end: number): number {
+  const from = text.lastIndexOf("\n", end - 1) + 1;
+  for (const m of text.slice(from, end).matchAll(CSHARP_LITERAL))
+    if (from + m.index + m[0].length === end) return from + m.index;
+  return skipStringBack(text, end);
+}
+
 /** Start of a `<...>` generic argument list closing at `close - 1`, or -1. */
 function matchGeneric(text: string, close: number): number {
   let depth = 0;
@@ -537,7 +547,7 @@ export function scanExpressionStart(text: string, end: number, language: string)
         continue;
       }
       if (c === '"' || c === "'" || c === "`") {
-        const s = skipStringBack(text, i);
+        const s = language === "csharp" ? csharpStringStart(text, i) : skipStringBack(text, i);
         if (s < 0) break;
         i = s;
         break;
@@ -570,11 +580,18 @@ export function scanExpressionStart(text: string, end: number, language: string)
     else if (before.endsWith(".") && !before.endsWith("..")) i -= 1;
     else break;
     // A C# call chain may put each link on its own line.
-    if (language === "csharp") i -= /(?:\s*\n\s*)?$/.exec(text.slice(0, i))![0].length;
+    const gap = language === "csharp" ? /\s*\n\s*$/.exec(text.slice(0, i)) : null;
+    if (gap) {
+      const above = text.slice(text.lastIndexOf("\n", gap.index - 1) + 1, gap.index);
+      // The line above ends in a comment, not in the chain.
+      if (/\/\/|\*\/$/.test(above.replace(/"(?:\\.|[^"\\])*"/g, '""'))) return end;
+      i = gap.index;
+    }
     if (i <= 0) break;
   }
   if (i === end) return end;
   // Skip a leading link that has nothing before it.
+  while (i < end && /\s/.test(text[i]!)) i++;
   while (text[i] === "." || text[i] === ":") i++;
   // `new Foo()` (Java, Kotlin has no `new`, TS/JS, C#).
   const m = /\bnew\s+$/.exec(text.slice(Math.max(0, i - 12), i));
@@ -605,17 +622,27 @@ function csharpLineExpression(state: EditorState, start: number, dot: number): n
   if (from >= start) return null;
   const text = state.sliceDoc(from, dot).replace(/\$?@?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
   const body = text.replace(/^await\s+/, "");
-  if (KEYWORD_START.test(body) || /^(using|lock|switch|do|foreach|goto|#|\/\/|[.?:&|,)\]}])/.test(body)) return null;
-  if (/[;{}]|\/\/|=>|[^=!<>]=[^=]|<<=|>>=/.test(body)) return null;
-  // `Type name` declares; `x is Type` and `new Type` do not.
-  const words = /^([\w.<>[\]?,]+)\s+(\w+)/.exec(body);
-  if (words && words[1] !== "new" && !CSHARP_INFIX.test(words[2]!)) return null;
+  if (KEYWORD_START.test(body) || /^((using|lock|switch|do|foreach|goto)\b|#|\/\/|[.?:&|,)\]}=*/%<>^])/.test(body))
+    return null;
+  // `+ b` goes on with the line above, unless that ended a statement.
+  if (/^[+-]/.test(body)) {
+    const above = state.sliceDoc(Math.max(0, from - 2000), from).replace(/\/\/.*$/gm, "");
+    if (/[^;{}:\s]\s*$/.test(above)) return null;
+  }
+  // Arguments may hold anything (`Where(x => x.Ok)`): only what is outside them decides.
+  let outer = "";
   let depth = 0;
   for (const c of body) {
+    if ((c === ")" || c === "]") && --depth < 0) return null;
+    if (depth === 0) outer += c;
     if (c === "(" || c === "[") depth++;
-    else if ((c === ")" || c === "]") && --depth < 0) return null;
   }
-  return depth === 0 ? from : null;
+  if (depth !== 0) return null;
+  if (/[;{}]|\/\/|=>|[^=!<>]=[^=]|<<=|>>=/.test(outer)) return null;
+  // `Type name` declares; `x is Type` and `new Type` do not.
+  const words = /^([\w.<>[\]?,]+)\s+(\w+)/.exec(outer);
+  if (words && words[1] !== "new" && !CSHARP_INFIX.test(words[2]!)) return null;
+  return from;
 }
 
 /**
@@ -636,6 +663,8 @@ export function findPostfixTarget(state: EditorState, pos: number, language: str
   const start = windowFrom + scanExpressionStart(text, text.length, language);
   if (start >= dot) return null;
   const inner = state.sliceDoc(start, dot);
+  // Only the braces of `new Foo { … }`.
+  if (language === "csharp" && inner.startsWith("{")) return null;
   // `1.` is a number literal being typed, but `count == 0.if` ends a C# comparison.
   const number = /^\d+$/.test(inner);
   if (number && (language !== "csharp" || !key)) return null;

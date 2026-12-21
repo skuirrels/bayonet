@@ -11,6 +11,7 @@ import {
   pickedCompletion,
   prevSnippetField,
   selectedCompletion,
+  selectedCompletionIndex,
   snippet,
   snippetKeymap,
   startCompletion,
@@ -564,10 +565,11 @@ export function expandPostfixAtCaret(view: EditorView): boolean {
   return true;
 }
 
-/** The caret ends a whole postfix key and the completion popup selects only a fuzzy match for it. */
+/** The caret ends a whole postfix key and the completion popup proposes only a fuzzy match for it. */
 function postfixKeyOverSelection(state: EditorState): boolean {
   const selected = selectedCompletion(state);
-  if (!selected || !usePostfixSettings.getState().expandWithTab) return false;
+  // An item further down was chosen with the arrow keys.
+  if (!selected || selectedCompletionIndex(state) !== 0 || !usePostfixSettings.getState().expandWithTab) return false;
   const found = postfixAt(state, state.selection.main.head);
   const key = found?.target.key;
   if (!key || !found.templates.some((t) => t.key === key)) return false;

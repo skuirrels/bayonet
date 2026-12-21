@@ -311,11 +311,11 @@ const csharp = group(
   "cs",
   ["csharp"],
   [
-    { abbrev: "class", description: "Class", body: "public class $NAME$\n{\n\t$END$\n}" },
-    { abbrev: "interface", description: "Interface", body: "public interface $NAME$\n{\n\t$END$\n}" },
-    { abbrev: "struct", description: "Struct", body: "public struct $NAME$\n{\n\t$END$\n}" },
-    { abbrev: "record", description: "Positional record", body: "public record $NAME$($PARAMS$);$END$" },
-    { abbrev: "enum", description: "Enum", body: "public enum $NAME$\n{\n\t$END$\n}" },
+    { abbrev: "class", description: "Class", body: "class $NAME$\n{\n\t$END$\n}" },
+    { abbrev: "interface", description: "Interface", body: "interface $NAME$\n{\n\t$END$\n}" },
+    { abbrev: "struct", description: "Struct", body: "struct $NAME$\n{\n\t$END$\n}" },
+    { abbrev: "record", description: "Positional record", body: "record $NAME$($PARAMS$);$END$" },
+    { abbrev: "enum", description: "Enum", body: "enum $NAME$\n{\n\t$END$\n}" },
     {
       abbrev: "ctor",
       description: "Constructor",
@@ -397,7 +397,7 @@ const csharp = group(
     {
       abbrev: "try",
       description: "try / catch",
-      body: "try\n{\n\t$END$\n}\ncatch ($EXC$ e)\n{\n\tthrow;\n}",
+      body: "try\n{\n\t$END$\n}\ncatch ($EXC$)\n{\n\tthrow;\n}",
       variables: [v("EXC", undefined, '"Exception"')],
     },
     { abbrev: "tryf", description: "try / finally", body: "try\n{\n\t$END$\n}\nfinally\n{\n\t$CLEANUP$\n}" },

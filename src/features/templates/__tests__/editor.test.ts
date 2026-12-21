@@ -9,6 +9,7 @@ import {
   autocompletion,
   completionStatus,
   hasNextSnippetField,
+  setSelectedCompletion,
   snippet,
 } from "@codemirror/autocomplete";
 import {
@@ -133,8 +134,8 @@ describe("postfix expansion", () => {
   it("keeps the indentation of an expression over several lines", async () => {
     const v = await editor("csharp", `${chain}.var`, undefined, [indentUnit.of("    ")]);
     expect(expandPostfixAtCaret(v)).toBe(true);
-    await vi.waitFor(() => expect(v.state.doc.toString()).toContain("var items"));
-    expect(v.state.doc.toString()).toBe(`${chain.replace("        items", "        var items = items")};`);
+    await vi.waitFor(() => expect(v.state.doc.toString()).toContain("var itemsList"));
+    expect(v.state.doc.toString()).toBe(`${chain.replace("        items", "        var itemsList = items")};`);
   });
 
   it("indents it further inside a block", async () => {
@@ -147,20 +148,24 @@ describe("postfix expansion", () => {
   });
 
   it.each([
-    ["a fuzzy match", "LongCount", true],
-    ["a member that starts with the key", "NotNull", false],
-  ])("Tab expands a whole key with %s selected in the popup: %s → %s", async (_, label, expands) => {
+    ["a fuzzy match", ["LongCount"], 0, true],
+    ["a member that starts with the key", ["NotNull"], 0, false],
+    ["an item chosen with the arrow keys", ["LongCount", "LongCountBy"], 1, false],
+  ] as const)("Tab with %s selected in the popup", async (_, labels, down, expands) => {
     const v = await editor("csharp", "class A\n{\n    name.no", undefined, [
       postfixTabKeys,
       autocompletion({
         interactionDelay: 0,
-        override: [(cx) => ({ from: cx.pos - cx.matchBefore(/\w*/)!.text.length, options: [{ label }] })],
+        override: [
+          (cx) => ({ from: cx.pos - cx.matchBefore(/\w*/)!.text.length, options: labels.map((label) => ({ label })) }),
+        ],
       }),
     ]);
     const head = v.state.doc.length;
     v.dispatch({ changes: { from: head, insert: "t" }, selection: { anchor: head + 1 }, userEvent: "input.type" });
     await vi.waitFor(() => expect(completionStatus(v.state)).toBe("active"));
     await tick();
+    if (down) v.dispatch({ effects: setSelectedCompletion(down) });
     // Otherwise Tab is left to the popup.
     expect(tab(v)).toBe(expands);
     if (expands) await vi.waitFor(() => expect(v.state.doc.toString()).toBe("class A\n{\n    !name"));

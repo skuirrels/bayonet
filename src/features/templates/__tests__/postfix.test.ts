@@ -118,6 +118,30 @@ describe("postfix target", () => {
       expect(await statement("x <= limit.if")).toEqual(["x <= limit"]);
       expect(await statement("!done.if")).toEqual(["!done"]);
       expect(await statement("shape is Circle.if")).toEqual(["shape is Circle"]);
+      expect(await statement("document.Pages == 0.if")).toEqual(["document.Pages == 0"]);
+    });
+
+    it("allows lambdas in the arguments", async () => {
+      expect(await statement("!items.Any(x => x.Ok).if")).toEqual(["!items.Any(x => x.Ok)"]);
+      const query = "await db.Users\n            .Where(u => { return u.Id == 1; })\n            .ToListAsync()";
+      expect(await statement(`${query}.var`)).toEqual([query]);
+    });
+
+    it("takes a whole verbatim or raw string", async () => {
+      for (const s of ['@"say ""hi"""', '$@"a ""b"" {c}"', '"""a "b" c"""'])
+        expect((await target("csharp", `x = ${s}.par`))!.candidates.map((c) => c.text)).toEqual([s]);
+    });
+
+    it("offers no statement template on a continuation line", async () => {
+      for (const line of ["var x\n            = b.var", "var x = a\n            + b.if", "ok = a\n            == b.if"])
+        expect(await statement(line), line).toEqual([]);
+      expect(await statement("F(); // note\n        -x.if")).toEqual(["-x"]);
+    });
+
+    it("takes no part of an initialiser or a comment", async () => {
+      expect(await statement("new List<int> { 1, 2 }.par")).toBeNull();
+      expect(await statement("items // active ones\n            .ToList().not")).toBeNull();
+      expect((await target("csharp", "x =\n    .Foo().not"))!.candidates[0]!.text).toBe("Foo()");
     });
 
     it("follows a call chain over several lines", async () => {
