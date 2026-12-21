@@ -26,9 +26,9 @@ function nodeName(state: EditorState, node: SyntaxNode, kind: "class" | "func"):
   return kind === "class" && /^Impl/.test(node.name) ? names[names.length - 1]! : names[0]!;
 }
 
-function scanBack(text: string, re: RegExp): string | null {
+function scanBack(text: string, re: RegExp, skip: (index: number) => boolean): string | null {
   let last: string | null = null;
-  for (const m of text.matchAll(re)) last = m[m.length - 1] ?? null;
+  for (const m of text.matchAll(re)) if (!skip(m.index)) last = m[m.length - 1] ?? null;
   return last;
 }
 
@@ -40,14 +40,18 @@ export function enclosingName(state: EditorState, pos: number, kind: "class" | "
       if (name) return name;
     }
   }
-  const before = state.sliceDoc(Math.max(0, pos - 20000), pos);
+  const base = Math.max(0, pos - 20000);
+  const before = state.sliceDoc(base, pos);
+  // "the class that …" in a comment names nothing.
+  const commented = (index: number) => inComment(state, base + index + 1);
   const found =
     kind === "class"
       ? scanBack(
           before,
-          /\b(?:class|interface|struct|enum|trait|object|record|impl(?:<[^>\n]*>)?(?:\s+[\w:<>]+\s+for)?)\s+([A-Za-z_$][\w$]*)/g,
+          /\b(?:class|interface|struct|enum|trait|object|record(?:\s+(?:class|struct))?|impl(?:<[^>\n]*>)?(?:\s+[\w:<>]+\s+for)?)\s+([A-Za-z_$][\w$]*)/g,
+          commented,
         )
-      : scanBack(before, /\b(?:fn|def|func|function|fun)\s+(?:\([^)\n]*\)\s*)?([A-Za-z_$][\w$]*)\s*[(<]/g);
+      : scanBack(before, /\b(?:fn|def|func|function|fun)\s+(?:\([^)\n]*\)\s*)?([A-Za-z_$][\w$]*)\s*[(<]/g, commented);
   return found ?? "";
 }
 
@@ -98,6 +102,40 @@ const STOP_WORDS = new Set([
   "of",
 ]);
 
+/** C# members that say nothing about the value: the name comes from what precedes them. */
+const CSHARP_STOP_WORDS = new Set([
+  "ToList",
+  "ToArray",
+  "ToDictionary",
+  "ToHashSet",
+  "ToString",
+  "AsEnumerable",
+  "AsQueryable",
+  "AsNoTracking",
+  "ConfigureAwait",
+  "Result",
+  "Value",
+  "Where",
+  "Select",
+  "OrderBy",
+  "OrderByDescending",
+  "First",
+  "FirstOrDefault",
+  "Single",
+  "SingleOrDefault",
+  "Last",
+  "LastOrDefault",
+]);
+
+/** `_users.GetUserAsync(id)` → `user`, `items.Where(…).ToList()` → `items`. */
+function csharpName(parts: string[]): string {
+  const words = parts.map((p) => p.replace(/^(.+)Async$/, "$1"));
+  while (words.length > 1 && CSHARP_STOP_WORDS.has(words[words.length - 1]!)) words.pop();
+  const word = (words[words.length - 1] ?? "").replace(/^_+/, "").replace(/^Get(?=[A-Z])/, "");
+  const name = decapitalize(word);
+  return CSHARP_KEYWORDS.has(name) ? `${name}Value` : name;
+}
+
 /**
  * Variable name for an expression, IDEA-style: `getUserName()` → `userName`,
  * `items.iter()` → `iter`, `new ArrayList<>()` → `arrayList`.
@@ -109,6 +147,7 @@ export function suggestVariableName(expr: string, language: string, fallback = "
     .replace(/\((?:[^()]|\([^()]*\))*\)|\[(?:[^[\]])*\]/g, "")
     .replace(/[?!&*]/g, "");
   const parts = cleaned.split(/\.|::|->|\s+/).filter((p) => /^[A-Za-z_$][\w$]*$/.test(p));
+  if (language === "csharp") return csharpName(parts.filter((p) => p !== "new" && p !== "await")) || fallback;
   let word = parts[parts.length - 1] ?? "";
   if (word === "new" || !word) word = parts[parts.length - 2] ?? "";
   const m = /^(get|is|has|to|as)([A-Z_].*)$/.exec(word);
@@ -163,6 +202,16 @@ const KEYWORDS = new Set([
   "try",
   "catch",
 ]);
+
+const CSHARP_KEYWORDS = new Set(
+  (
+    "abstract as base bool break byte case catch char checked class const continue decimal default delegate do double " +
+    "else enum event explicit extern false finally fixed float for foreach goto if implicit in int interface internal " +
+    "is lock long namespace new null object operator out override params private protected public readonly ref return " +
+    "sbyte sealed short sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked " +
+    "unsafe ushort using virtual void volatile while"
+  ).split(" "),
+);
 
 export interface TemplateEnvInput {
   state: EditorState;

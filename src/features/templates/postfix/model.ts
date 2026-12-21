@@ -316,7 +316,107 @@ const kotlin = set(
   ],
 );
 
-export const POSTFIX_TEMPLATES: readonly PostfixTemplate[] = [...tsLike, ...rust, ...python, ...go, ...java, ...kotlin];
+/** Braces go on their own line, .NET's default style. */
+const block = (head: string) => `${head}\n{\n\t$END$\n}`;
+
+const csharp = set(
+  "cs",
+  ["csharp"],
+  [
+    { key: "if", description: "if (expr)", body: block("if ($EXPR$)"), statement: true },
+    { key: "else", description: "if (!expr)", body: block("if (!$EXPR$)"), statement: true, wrapCompound: true },
+    { key: "not", description: "!expr", body: "!$EXPR$$END$", wrapCompound: true },
+    {
+      key: "var",
+      description: "var name = expr;",
+      body: "var $NAME$ = $EXPR$;$END$",
+      statement: true,
+      variables: [NAME],
+    },
+    { key: "return", description: "return expr;", body: "return $EXPR$;$END$", statement: true },
+    { key: "cw", description: "Console.WriteLine(expr)", body: "Console.WriteLine($EXPR$);$END$", statement: true },
+    {
+      key: "foreach",
+      description: "foreach (var item in expr)",
+      body: block("foreach (var $ITEM$ in $EXPR$)"),
+      statement: true,
+      variables: [ITEM],
+    },
+    {
+      key: "for",
+      description: "for (var i = 0; i < expr; i++)",
+      body: block("for (var $I$ = 0; $I$ < $EXPR$; $I$++)"),
+      statement: true,
+      wrapCompound: true,
+      variables: [I],
+    },
+    {
+      key: "forr",
+      description: "for (var i = expr - 1; i >= 0; i--)",
+      body: block("for (var $I$ = $EXPR$ - 1; $I$ >= 0; $I$--)"),
+      statement: true,
+      wrapCompound: true,
+      variables: [I],
+    },
+    {
+      key: "nn",
+      description: "if (expr is not null)",
+      body: block("if ($EXPR$ is not null)"),
+      statement: true,
+      wrapCompound: true,
+    },
+    {
+      key: "notnull",
+      description: "if (expr is not null)",
+      body: block("if ($EXPR$ is not null)"),
+      statement: true,
+      wrapCompound: true,
+    },
+    {
+      key: "null",
+      description: "if (expr is null)",
+      body: block("if ($EXPR$ is null)"),
+      statement: true,
+      wrapCompound: true,
+    },
+    { key: "while", description: "while (expr)", body: block("while ($EXPR$)"), statement: true },
+    {
+      key: "switch",
+      description: "switch (expr)",
+      body: "switch ($EXPR$)\n{\n\tcase $VALUE$:\n\t\t$END$\n\t\tbreak;\n}",
+      statement: true,
+    },
+    {
+      key: "using",
+      description: "using var name = expr;",
+      body: "using var $NAME$ = $EXPR$;$END$",
+      statement: true,
+      variables: [NAME],
+    },
+    { key: "lock", description: "lock (expr)", body: block("lock ($EXPR$)"), statement: true },
+    { key: "await", description: "await expr", body: "await $EXPR$$END$", wrapCompound: true },
+    { key: "par", description: "(expr)", body: "($EXPR$)$END$" },
+    { key: "cast", description: "((Type)expr)", body: "(($TYPE$)$EXPR$)$END$", wrapCompound: true },
+    { key: "nameof", description: "nameof(expr)", body: "nameof($EXPR$)$END$" },
+    {
+      key: "try",
+      description: "try { expr } catch",
+      body: "try\n{\n\t$EXPR$;$END$\n}\ncatch (Exception e)\n{\n\tthrow;\n}",
+      statement: true,
+    },
+    { key: "throw", description: "throw expr;", body: "throw $EXPR$;$END$", statement: true },
+  ],
+);
+
+export const POSTFIX_TEMPLATES: readonly PostfixTemplate[] = [
+  ...tsLike,
+  ...rust,
+  ...python,
+  ...go,
+  ...java,
+  ...kotlin,
+  ...csharp,
+];
 
 export const POSTFIX_GROUPS: Array<{ id: string; title: string }> = [
   { id: "ts", title: "JavaScript / TypeScript" },
@@ -325,6 +425,7 @@ export const POSTFIX_GROUPS: Array<{ id: string; title: string }> = [
   { id: "go", title: "Go" },
   { id: "java", title: "Java" },
   { id: "kt", title: "Kotlin" },
+  { id: "cs", title: "C#" },
 ];
 
 export function postfixTemplatesFor(language: string, disabled: ReadonlySet<string> = new Set()): PostfixTemplate[] {
@@ -353,6 +454,7 @@ const POSTFIX_OPS: Record<string, string> = {
   typescript: "!",
   typescriptreact: "!",
   swift: "!?",
+  csharp: "!?",
 };
 
 /** Index of the bracket opening the one that closes at `close - 1`, or -1. */
@@ -392,6 +494,8 @@ function skipStringBack(text: string, end: number): number {
         !(k > 1 && IDENT.test(text[k - 2]!) && !/[rbfuRBFU]/.test(text[k - 2]!))
       )
         k--;
+      // C# interpolated and verbatim strings (`$"…"`, `@"…"`, `$@"…"`).
+      while (q === '"' && k > 0 && /[$@]/.test(text[k - 1]!)) k--;
       return k;
     }
   }
@@ -465,6 +569,8 @@ export function scanExpressionStart(text: string, end: number, language: string)
     else if (before === "::" || before === "->") i -= 2;
     else if (before.endsWith(".") && !before.endsWith("..")) i -= 1;
     else break;
+    // A C# call chain may put each link on its own line.
+    if (language === "csharp") i -= /(?:\s*\n\s*)?$/.exec(text.slice(0, i))![0].length;
     if (i <= 0) break;
   }
   if (i === end) return end;
@@ -485,6 +591,33 @@ function lineIsBlankBefore(state: EditorState, pos: number): boolean {
   return state.sliceDoc(line.from, pos).trim() === "";
 }
 
+/** Words a C# expression can put between two operands (`x is string s`, `a as B`). */
+const CSHARP_INFIX = /^(is|as|and|or|not|switch|with)$/;
+
+/**
+ * Start of the C# expression that fills the line up to `dot`: `await LoadAsync()`,
+ * `a == b`. The C# mode has no syntax tree to widen through, so the line's text decides;
+ * null when it holds more than an expression (an assignment, a declaration, a keyword).
+ */
+function csharpLineExpression(state: EditorState, start: number, dot: number): number | null {
+  const line = state.doc.lineAt(start);
+  const from = line.from + /^\s*/.exec(line.text)![0].length;
+  if (from >= start) return null;
+  const text = state.sliceDoc(from, dot).replace(/\$?@?"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""');
+  const body = text.replace(/^await\s+/, "");
+  if (KEYWORD_START.test(body) || /^(using|lock|switch|do|foreach|goto|#|\/\/|[.?:&|,)\]}])/.test(body)) return null;
+  if (/[;{}]|\/\/|=>|[^=!<>]=[^=]|<<=|>>=/.test(body)) return null;
+  // `Type name` declares; `x is Type` and `new Type` do not.
+  const words = /^([\w.<>[\]?,]+)\s+(\w+)/.exec(body);
+  if (words && words[1] !== "new" && !CSHARP_INFIX.test(words[2]!)) return null;
+  let depth = 0;
+  for (const c of body) {
+    if (c === "(" || c === "[") depth++;
+    else if ((c === ")" || c === "]") && --depth < 0) return null;
+  }
+  return depth === 0 ? from : null;
+}
+
 /**
  * Finds the postfix key and candidate expressions before the caret: `foo.bar().if|`
  * → key `if`, expressions [`foo.bar()`]. Wider expressions (`a + b`) are
@@ -503,10 +636,20 @@ export function findPostfixTarget(state: EditorState, pos: number, language: str
   const start = windowFrom + scanExpressionStart(text, text.length, language);
   if (start >= dot) return null;
   const inner = state.sliceDoc(start, dot);
-  if (/^\d+$/.test(inner)) return null; // `1.` is a number literal being typed
+  // `1.` is a number literal being typed, but `count == 0.if` ends a C# comparison.
+  const number = /^\d+$/.test(inner);
+  if (number && (language !== "csharp" || !key)) return null;
   const candidates: PostfixTarget["candidates"] = [
     { from: start, text: inner, statement: lineIsBlankBefore(state, start) },
   ];
+
+  if (language === "csharp") {
+    const from = csharpLineExpression(state, start, dot);
+    if (number) candidates.pop();
+    if (from !== null) candidates.push({ from, text: state.sliceDoc(from, dot), statement: true });
+    if (!candidates.length) return null;
+    return { dot, end: pos, key, candidates };
+  }
 
   // Widen through the syntax tree: ancestors ending at the key (or the dot).
   let n: ReturnType<ReturnType<typeof syntaxTree>["resolveInner"]> | null = syntaxTree(state).resolveInner(dot, -1);

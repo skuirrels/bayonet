@@ -13,7 +13,7 @@ import {
   registerSettingsPage,
   type MenuGroupContext,
 } from "@/workbench/contributions";
-import { insertLiveTemplate, surroundTarget, surroundWith, templateEditorExtension } from "./editor";
+import { insertLiveTemplate, postfixTabKeys, surroundTarget, surroundWith, templateEditorExtension } from "./editor";
 import { ChooserHost } from "./popup/Chooser";
 import { NewFileDialogHost, openNewFileDialog } from "./files/NewFileDialog";
 import { defaultDirectory } from "./files/create";
@@ -172,6 +172,8 @@ export function activateSettingsPages(): () => void {
 
 export function activate(): () => void {
   const disposers = [
+    // Before "lsp" (50), whose Tab accepts the popup's selection.
+    registerEditorContribution({ id: "templates.postfixTab", order: 45, extensions: () => postfixTabKeys }),
     registerEditorContribution({ id: "templates", order: 90, extensions: templateEditorExtension }),
     registerOverlay({ id: "templates.chooser", component: ChooserHost }),
     registerOverlay({ id: "templates.newFile", component: NewFileDialogHost }),

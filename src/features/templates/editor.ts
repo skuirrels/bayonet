@@ -10,6 +10,7 @@ import {
   nextSnippetField,
   pickedCompletion,
   prevSnippetField,
+  selectedCompletion,
   snippet,
   snippetKeymap,
   startCompletion,
@@ -489,7 +490,10 @@ export function surroundWith(
 export function applyPostfix(view: EditorView, t: PostfixTemplate, target: PostfixTarget) {
   const candidates = candidatesFor(t, target);
   const run = (c: PostfixTarget["candidates"][number]) => {
-    const expr = t.wrapCompound && isCompound(c.text) ? `(${c.text})` : c.text;
+    // The snippet indents every line like the first, so later lines give up that indentation.
+    const indent = /^[ \t]*/.exec(view.state.doc.lineAt(c.from).text)![0];
+    const text = c.text.replaceAll(`\n${indent}`, "\n");
+    const expr = t.wrapCompound && isCompound(c.text) ? `(${text})` : text;
     // The key may have grown since the target was computed (completion).
     const end = Math.max(target.end, view.state.selection.main.head);
     if (t.action && getAction(t.action)) {
@@ -560,6 +564,16 @@ export function expandPostfixAtCaret(view: EditorView): boolean {
   return true;
 }
 
+/** The caret ends a whole postfix key and the completion popup selects only a fuzzy match for it. */
+function postfixKeyOverSelection(state: EditorState): boolean {
+  const selected = selectedCompletion(state);
+  if (!selected || !usePostfixSettings.getState().expandWithTab) return false;
+  const found = postfixAt(state, state.selection.main.head);
+  const key = found?.target.key;
+  if (!key || !found.templates.some((t) => t.key === key)) return false;
+  return !selected.label.toLowerCase().startsWith(key.toLowerCase());
+}
+
 // ---------------------------------------------------------------------------
 // Completion
 
@@ -596,6 +610,21 @@ export const templateCompletionSource: CompletionSource = (ctx: CompletionContex
 
 // ---------------------------------------------------------------------------
 // Extension
+
+/** Tab in the completion popup, ahead of the popup's own: a whole postfix key wins over a fuzzy match. */
+export const postfixTabKeys: Extension = Prec.highest(
+  keymap.of([
+    {
+      key: "Tab",
+      run: (view) => {
+        if (view.state.readOnly || completionStatus(view.state) !== "active") return false;
+        if (!postfixKeyOverSelection(view.state)) return false;
+        closeCompletion(view);
+        return expandPostfixAtCaret(view);
+      },
+    },
+  ]),
+);
 
 export function templateEditorExtension(ctx: EditorDocContext): Extension {
   return [

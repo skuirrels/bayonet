@@ -337,6 +337,9 @@ function dedentSelection(text: string, indent: string | undefined): string[] {
   return lines.map((l, i) => (i === 0 ? l.trimStart() : l.startsWith(strip!) ? l.slice(strip!.length) : l.trimStart()));
 }
 
+/** The tabs the last line of `text` starts with. */
+const lineTabs = (text: string) => /^\t*/.exec(text.slice(text.lastIndexOf("\n") + 1))![0];
+
 function commonPrefix(a: string, b: string): string {
   let i = 0;
   while (i < a.length && i < b.length && a[i] === b[i]) i++;
@@ -385,17 +388,17 @@ export function expandTemplate(t: Pick<LiveTemplate, "body" | "variables">, env:
       hasEnd = true;
     } else if (s.t === "selection") {
       const sel = env.selection ?? "";
-      const lineStart = snippet.lastIndexOf("\n") + 1;
-      const tabs = /^\t*/.exec(snippet.slice(lineStart))![0];
-      const lines = dedentSelection(sel, env.selectionIndent);
-      const joined = lines.map((l, i) => (i === 0 ? l : tabs + l)).join("\n");
+      const joined = dedentSelection(sel, env.selectionIndent).join(`\n${lineTabs(snippet)}`);
       snippet += escapeText(joined);
       preview += joined;
     } else {
       const value = values[s.name] ?? "";
       const stop = stops.get(s.name);
       if (stop === undefined) {
-        snippet += escapeText(value);
+        const text = value.replaceAll("\n", `\n${lineTabs(snippet)}`);
+        snippet += escapeText(text);
+        preview += text;
+        continue;
       } else {
         const d = fieldDefault(value);
         snippet += d ? `\${${stop}:${d}}` : `\${${stop}}`;

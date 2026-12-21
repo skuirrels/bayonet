@@ -18,6 +18,7 @@ const MODES: Record<string, string> = {
   go: "Go",
   java: "Java",
   kotlin: "Kotlin",
+  csharp: "C#",
 };
 
 async function target(language: string, doc: string) {
@@ -85,6 +86,61 @@ describe("postfix target", () => {
     expect((await target("kotlin", "fun f() {\n  user?.name.nn"))!.candidates[0]!.text).toBe("user?.name");
   });
 
+  describe("C#", () => {
+    /** The expression a statement template (`.if`, `.var`) uses for `line`, in a method body. */
+    const statement = async (line: string) => {
+      const t = await target("csharp", `class A\n{\n    void F()\n    {\n        ${line}`);
+      const tpl = postfixTemplatesFor("csharp").find((x) => x.key === "if")!;
+      return t && candidatesFor(tpl, t).map((c) => c.text);
+    };
+
+    it("takes a call, a constructor and a null-forgiving or conditional chain", async () => {
+      expect(await statement("user?.Name.if")).toEqual(["user?.Name"]);
+      expect(await statement("user!.Name.if")).toEqual(["user!.Name"]);
+      expect(await statement("rows?[0].Id.if")).toEqual(["rows?[0].Id"]);
+      expect(await statement("new Dictionary<string, List<int>>().var")).toEqual([
+        "new Dictionary<string, List<int>>()",
+      ]);
+    });
+
+    it("takes the prefix of interpolated and verbatim strings", async () => {
+      expect(await statement('$"hi {name}".var')).toEqual(['$"hi {name}"']);
+      expect(await statement('$@"a{b}".var')).toEqual(['$@"a{b}"']);
+      expect(await statement('Log($"hi {name}", x).var')).toEqual(['Log($"hi {name}", x)']);
+    });
+
+    it("widens to the expression that fills the line", async () => {
+      expect(await statement("await LoadAsync(id).var")).toEqual(["await LoadAsync(id)"]);
+      expect(await statement("a.Count == b.if")).toEqual(["a.Count == b"]);
+      expect(await statement("a.Count == 0.if")).toEqual(["a.Count == 0"]);
+      expect(await statement("a.Count == 0.")).toBeNull();
+      expect(await statement("0.if")).toBeNull();
+      expect(await statement("x <= limit.if")).toEqual(["x <= limit"]);
+      expect(await statement("!done.if")).toEqual(["!done"]);
+      expect(await statement("shape is Circle.if")).toEqual(["shape is Circle"]);
+    });
+
+    it("follows a call chain over several lines", async () => {
+      expect(await statement("items\n            .Where(x => x.Ok)\n            .ToList().var")).toEqual([
+        "items\n            .Where(x => x.Ok)\n            .ToList()",
+      ]);
+    });
+
+    it("offers no statement template where the line is more than an expression", async () => {
+      for (const line of [
+        "var x = y.if",
+        "x += y.if",
+        "return y.if",
+        "string name.if",
+        "Foo(a, b.if",
+        "if (a) b.if",
+        "F(); b.if",
+        "Func<int> f = () => b.if",
+      ])
+        expect(await statement(line), line).toEqual([]);
+    });
+  });
+
   it("returns null without a key position or expression", async () => {
     expect(await target("typescript", "foo")).toBeNull();
     expect(await target("typescript", "  .if")).toBeNull();
@@ -101,7 +157,7 @@ describe("postfix target", () => {
   });
 
   it("every language has the core keys", () => {
-    for (const lang of ["typescript", "rust", "python", "go", "java", "kotlin"]) {
+    for (const lang of ["typescript", "rust", "python", "go", "java", "kotlin", "csharp"]) {
       const keys = postfixTemplatesFor(lang).map((t) => t.key);
       for (const k of ["if", "not", "return", "par", "nn"].filter((k) => !(lang === "rust" && k === "nn")))
         expect(keys).toContain(k);

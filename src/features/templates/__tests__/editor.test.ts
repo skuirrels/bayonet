@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerAction } from "@/platform/actions";
 import { EditorSelection, EditorState, type Extension } from "@codemirror/state";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
-import { ensureSyntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, indentUnit } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import {
   CompletionContext,
@@ -15,6 +15,7 @@ import {
   EXCLUSIVE_COMPLETION_KEY,
   expandLiveTemplateAtCaret,
   insertLiveTemplate,
+  postfixTabKeys,
   expandPostfixAtCaret,
   surroundWith,
   templateCompletionSource,
@@ -22,7 +23,13 @@ import {
 } from "../editor";
 import { closeChooser, useChooser } from "../popup/store";
 
-const MODES: Record<string, string> = { typescript: "TypeScript", rust: "Rust", python: "Python", java: "Java" };
+const MODES: Record<string, string> = {
+  typescript: "TypeScript",
+  rust: "Rust",
+  python: "Python",
+  java: "Java",
+  csharp: "C#",
+};
 
 let view: EditorView | null = null;
 afterEach(() => {
@@ -99,6 +106,64 @@ describe("Tab expansion", () => {
     req.onPick(req.items[1]!, "");
     await tick();
     expect(v.state.doc.toString()).toBe("class A { void f() { boolean b = !(x > y)");
+  });
+});
+
+describe("C# templates", () => {
+  const body = (line: string) => `class Greeter\n{\n    ${line}`;
+
+  it("expands ctor with the class name at the caret's indentation", async () => {
+    const v = await editor("csharp", body("ctor"), undefined, [indentUnit.of("    ")]);
+    expect(expandLiveTemplateAtCaret(v)).toBe(true);
+    await vi.waitFor(() => expect(v.state.doc.toString()).toContain("Greeter("));
+    expect(v.state.doc.toString()).toBe(body("public Greeter()\n    {\n        \n    }"));
+  });
+
+  it("introduces a variable for an awaited call", async () => {
+    const v = await editor("csharp", body("await _users.GetUserAsync(id).var"));
+    expect(expandPostfixAtCaret(v)).toBe(true);
+    await vi.waitFor(() => expect(v.state.doc.toString()).toContain("var user"));
+    expect(v.state.doc.toString()).toBe(body("var user = await _users.GetUserAsync(id);"));
+  });
+});
+
+describe("postfix expansion", () => {
+  const chain = "class A\n{\n    void F()\n    {\n        items\n            .Where(x => x.Ok)\n            .ToList()";
+
+  it("keeps the indentation of an expression over several lines", async () => {
+    const v = await editor("csharp", `${chain}.var`, undefined, [indentUnit.of("    ")]);
+    expect(expandPostfixAtCaret(v)).toBe(true);
+    await vi.waitFor(() => expect(v.state.doc.toString()).toContain("var items"));
+    expect(v.state.doc.toString()).toBe(`${chain.replace("        items", "        var items = items")};`);
+  });
+
+  it("indents it further inside a block", async () => {
+    const v = await editor("csharp", `${chain}.try`, undefined, [indentUnit.of("    ")]);
+    expect(expandPostfixAtCaret(v)).toBe(true);
+    await vi.waitFor(() => expect(v.state.doc.toString()).toContain("catch"));
+    expect(v.state.doc.toString()).toContain(
+      "        {\n            items\n                .Where(x => x.Ok)\n                .ToList();\n        }",
+    );
+  });
+
+  it.each([
+    ["a fuzzy match", "LongCount", true],
+    ["a member that starts with the key", "NotNull", false],
+  ])("Tab expands a whole key with %s selected in the popup: %s → %s", async (_, label, expands) => {
+    const v = await editor("csharp", "class A\n{\n    name.no", undefined, [
+      postfixTabKeys,
+      autocompletion({
+        interactionDelay: 0,
+        override: [(cx) => ({ from: cx.pos - cx.matchBefore(/\w*/)!.text.length, options: [{ label }] })],
+      }),
+    ]);
+    const head = v.state.doc.length;
+    v.dispatch({ changes: { from: head, insert: "t" }, selection: { anchor: head + 1 }, userEvent: "input.type" });
+    await vi.waitFor(() => expect(completionStatus(v.state)).toBe("active"));
+    await tick();
+    // Otherwise Tab is left to the popup.
+    expect(tab(v)).toBe(expands);
+    if (expands) await vi.waitFor(() => expect(v.state.doc.toString()).toBe("class A\n{\n    !name"));
   });
 });
 
