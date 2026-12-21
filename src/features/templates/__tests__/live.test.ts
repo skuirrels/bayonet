@@ -189,6 +189,8 @@ describe("expansion", () => {
     for (const a of ["iferr", "fori", "func", "test"]) expect(has("go", a)).toBe(true);
     for (const a of ["psvm", "sout", "fori", "iter", "main"]) expect(has("java", a)).toBe(true);
     for (const a of ["main", "fun", "val", "sout"]) expect(has("kotlin", a)).toBe(true);
+    for (const a of ["ctor", "prop", "propfull", "cw", "foreach", "forr", "try", "using", "fact"])
+      expect(has("csharp", a)).toBe(true);
     for (const a of ["todo", "fixme"]) expect(has("go", a)).toBe(true);
     for (const a of ["fore", "forek", "pubf", "prisf", "thr", "eco", "rqro"]) expect(has("php", a)).toBe(true);
     expect(has("java", "fore")).toBe(false);
@@ -230,6 +232,17 @@ describe("expansion", () => {
     expect(nameFrom("404")).toBe("Component404");
     expect(nameFrom("2fa-form")).toBe("Component2faForm");
     expect(nameFrom("")).toBe("");
+  });
+
+  it("writes C# with braces on their own line", () => {
+    const cs = (abbrev: string) => BUILTIN_TEMPLATES.find((t) => t.id === `cs.${abbrev}`)!;
+    expect(expandTemplate(cs("foreach")).preview).toBe("foreach (var item in )\n{\n\t\n}");
+    // The modifier before the keyword stays the user's.
+    for (const a of ["class", "interface", "struct", "record", "enum"]) expect(cs(a).body.startsWith(a)).toBe(true);
+    expect(expandTemplate(cs("prop")).preview).toBe("public int Name { get; set; }");
+    expect(expandTemplate(cs("ctor"), { fns: { className: () => "Greeter" } }).snippet).toBe(
+      "public Greeter(${1})\n\\{\n\t${0}\n\\}",
+    );
   });
 
   it("writes PHP variables with their $", () => {
@@ -287,6 +300,18 @@ describe("editor context", () => {
     expect(enclosingName(s, s.doc.length, "func")).toBe("draw");
   });
 
+  it("names a C# type after its declaration, not a comment", async () => {
+    const at = async (doc: string) => enclosingName(await stateFor("C#", doc), doc.length, "class", "csharp");
+    expect(await at("public sealed class Greeter\n{\n    ")).toBe("Greeter");
+    expect(await at("class Greeter\n{\n    // the class that greets\n    ")).toBe("Greeter");
+    expect(await at('class Cart\n{\n    enum Status { Open }\n    string s = "}";\n    ')).toBe("Cart");
+    expect(await at("class Cart\n{\n    record Line(int Count);\n    ")).toBe("Cart");
+    expect(await at("class Form1(object gate)\n{\n    void F(object sender) { }\n    ")).toBe("Form1");
+    expect(await at("class Repo<T, U> where T : class where U : struct\n{\n    ")).toBe("Repo");
+    expect(await at('class A\n{\n    string s = "a class of things" + ')).toBe("A");
+    expect(await at("public record struct Point(int X)\n{\n    ")).toBe("Point");
+  });
+
   it("binds file and comment functions", async () => {
     const s = await stateFor("Rust", "fn main() {\n    \n}");
     const fns = templateFunctions({ state: s, pos: 16, path: "/p/src/main.rs", language: "rust", user: "ann" });
@@ -303,5 +328,15 @@ describe("editor context", () => {
     expect(suggestVariableName("loadUserProfile(id)", "python")).toBe("load_user_profile");
     expect(suggestVariableName("fetchUsers()", "typescript")).toBe("fetchUsers");
     expect(suggestVariableName("42", "typescript")).toBe("value");
+    expect(suggestVariableName("await _users.GetUserAsync(id)", "csharp")).toBe("user");
+    expect(suggestVariableName("_items.Where(x => x.Ok).ToList()", "csharp")).toBe("items");
+    // Never the variable the expression reads.
+    expect(suggestVariableName("items.Where(x => x.Ok).ToList()", "csharp")).toBe("itemsList");
+    expect(suggestVariableName("user.Value", "csharp")).toBe("userValue");
+    expect(suggestVariableName("items.First()", "csharp")).toBe("result");
+    expect(suggestVariableName("a == b", "csharp")).toBe("result");
+    expect(suggestVariableName("new List<int>()", "csharp")).toBe("list");
+    expect(suggestVariableName("row.String", "csharp")).toBe("stringValue");
+    expect(suggestVariableName("42", "csharp")).toBe("value");
   });
 });

@@ -26,13 +26,39 @@ function nodeName(state: EditorState, node: SyntaxNode, kind: "class" | "func"):
   return kind === "class" && /^Impl/.test(node.name) ? names[names.length - 1]! : names[0]!;
 }
 
-function scanBack(text: string, re: RegExp): string | null {
+function scanBack(text: string, re: RegExp, skip: (index: number) => boolean): string | null {
   let last: string | null = null;
-  for (const m of text.matchAll(re)) last = m[m.length - 1] ?? null;
+  for (const m of text.matchAll(re)) if (!skip(m.index)) last = m[m.length - 1] ?? null;
   return last;
 }
 
-export function enclosingName(state: EditorState, pos: number, kind: "class" | "func"): string {
+/** Whether the declaration at `index` ends before `pos`: its braces are closed, or it has none (`record A(int X);`). */
+function endsBefore(state: EditorState, index: number, pos: number): boolean {
+  const text = state.sliceDoc(index, pos);
+  let depth = 0;
+  for (const m of text.matchAll(/[{};]/g)) {
+    if (inCommentOrString(state, index + m.index + 1)) continue;
+    if (m[0] === "{") depth++;
+    else if (depth === 0 || (m[0] === "}" && --depth === 0)) return true;
+  }
+  return false;
+}
+
+/** The C# type whose body holds `pos`. Its mode has no syntax tree, so the text decides. */
+function csharpTypeName(state: EditorState, pos: number): string {
+  const base = Math.max(0, pos - 20000);
+  const before = state.sliceDoc(base, pos);
+  const declaration = /\b(?:class|interface|struct|enum|record(?:\s+(?:class|struct))?)\s+([A-Za-z_]\w*)/g;
+  const skip = (index: number) =>
+    inCommentOrString(state, base + index + 1) ||
+    // A constraint: `where T : class where U : struct`.
+    /[:,]\s*$/.test(before.slice(Math.max(0, index - 200), index)) ||
+    endsBefore(state, base + index, pos);
+  return scanBack(before, declaration, skip) ?? "";
+}
+
+export function enclosingName(state: EditorState, pos: number, kind: "class" | "func", language = ""): string {
+  if (language === "csharp" && kind === "class") return csharpTypeName(state, pos);
   const re = kind === "class" ? CLASS_NODE : FUNC_NODE;
   for (let n: SyntaxNode | null = syntaxTree(state).resolveInner(pos, -1); n; n = n.parent) {
     if (re.test(n.name)) {
@@ -40,14 +66,18 @@ export function enclosingName(state: EditorState, pos: number, kind: "class" | "
       if (name) return name;
     }
   }
-  const before = state.sliceDoc(Math.max(0, pos - 20000), pos);
+  const base = Math.max(0, pos - 20000);
+  const before = state.sliceDoc(base, pos);
+  // "the class that …" in a comment names nothing.
+  const commented = (index: number) => inComment(state, base + index + 1);
   const found =
     kind === "class"
       ? scanBack(
           before,
           /\b(?:class|interface|struct|enum|trait|object|record|impl(?:<[^>\n]*>)?(?:\s+[\w:<>]+\s+for)?)\s+([A-Za-z_$][\w$]*)/g,
+          commented,
         )
-      : scanBack(before, /\b(?:fn|def|func|function|fun)\s+(?:\([^)\n]*\)\s*)?([A-Za-z_$][\w$]*)\s*[(<]/g);
+      : scanBack(before, /\b(?:fn|def|func|function|fun)\s+(?:\([^)\n]*\)\s*)?([A-Za-z_$][\w$]*)\s*[(<]/g, commented);
   return found ?? "";
 }
 
@@ -98,6 +128,44 @@ const STOP_WORDS = new Set([
   "of",
 ]);
 
+/** C# members that say nothing about the value: the name comes from what precedes them. */
+const CSHARP_STOP_WORDS = new Set([
+  "ToList",
+  "ToArray",
+  "ToDictionary",
+  "ToHashSet",
+  "ToString",
+  "AsEnumerable",
+  "AsQueryable",
+  "AsNoTracking",
+  "ConfigureAwait",
+  "Result",
+  "Value",
+  "Where",
+  "Select",
+  "OrderBy",
+  "OrderByDescending",
+  "First",
+  "FirstOrDefault",
+  "Single",
+  "SingleOrDefault",
+  "Last",
+  "LastOrDefault",
+]);
+
+/** `_users.GetUserAsync(id)` → `user`, `_items.ToList()` → `items`. `taken`: the variables the expression reads. */
+function csharpName(parts: string[], taken: ReadonlySet<string>): string {
+  const words = parts.map((p) => p.replace(/^(.+)Async$/, "$1"));
+  while (words.length > 1 && CSHARP_STOP_WORDS.has(words[words.length - 1]!)) words.pop();
+  const word = (words[words.length - 1] ?? "").replace(/^_+/, "").replace(/^Get(?=[A-Z])/, "");
+  const name = decapitalize(word);
+  if (CSHARP_KEYWORDS.has(name)) return `${name}Value`;
+  if (!taken.has(name)) return name;
+  // `var items = items.ToList()` does not compile: `itemsList`.
+  const suffix = /^(?:To)?(List|Array|Dictionary|HashSet|String|Value)$/.exec(parts[parts.length - 1]!)?.[1];
+  return suffix ? name + suffix : "result";
+}
+
 /**
  * Variable name for an expression, IDEA-style: `getUserName()` → `userName`,
  * `items.iter()` → `iter`, `new ArrayList<>()` → `arrayList`.
@@ -109,6 +177,15 @@ export function suggestVariableName(expr: string, language: string, fallback = "
     .replace(/\((?:[^()]|\([^()]*\))*\)|\[(?:[^[\]])*\]/g, "")
     .replace(/[?!&*]/g, "");
   const parts = cleaned.split(/\.|::|->|\s+/).filter((p) => /^[A-Za-z_$][\w$]*$/.test(p));
+  if (language === "csharp") {
+    const taken = new Set(cleaned.split(/\s+/).map((word) => word.split(".")[0]!));
+    return (
+      csharpName(
+        parts.filter((p) => p !== "new" && p !== "await"),
+        taken,
+      ) || fallback
+    );
+  }
   let word = parts[parts.length - 1] ?? "";
   if (word === "new" || !word) word = parts[parts.length - 2] ?? "";
   const m = /^(get|is|has|to|as)([A-Z_].*)$/.exec(word);
@@ -164,6 +241,16 @@ const KEYWORDS = new Set([
   "catch",
 ]);
 
+const CSHARP_KEYWORDS = new Set(
+  (
+    "abstract as base bool break byte case catch char checked class const continue decimal default delegate do double " +
+    "else enum event explicit extern false finally fixed float for foreach goto if implicit in int interface internal " +
+    "is lock long namespace new null object operator out override params private protected public readonly ref return " +
+    "sbyte sealed short sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked " +
+    "unsafe ushort using virtual void volatile while"
+  ).split(" "),
+);
+
 export interface TemplateEnvInput {
   state: EditorState;
   pos: number;
@@ -182,7 +269,7 @@ export function templateFunctions(input: TemplateEnvInput): TemplateFunctions {
   const dot = file.lastIndexOf(".");
   const tokens = () => commentTokens(state, pos);
   return {
-    className: () => enclosingName(state, pos, "class"),
+    className: () => enclosingName(state, pos, "class", language),
     methodName: () => enclosingName(state, pos, "func"),
     functionName: () => enclosingName(state, pos, "func"),
     fileName: () => file,

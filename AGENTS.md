@@ -97,6 +97,16 @@ Run what CI runs for the parts you touched:
   `pnpm build`, and `pnpm e2e` for UI flows.
 - UI or runtime behaviour: verify in the running app (`.agents/skills/verify`).
 
+## Before merging to master
+
+Every PR gets a high-effort review before it merges, with no exceptions for small changes:
+
+1. In the PR's worktree, run `/code-review high --fix` on the whole branch diff against `origin/master`.
+2. Fix every issue it finds. If a finding is wrong or needs a product decision, don't drop it
+   silently: say why in the PR, and ask before merging when a decision is needed.
+3. Rerun the checks above for the parts the fixes touch, then commit and push.
+4. Merge only once CI is green on that last commit.
+
 ## Pitfalls
 
 - Run a subset of frontend tests with `pnpm vitest run <path>`. `pnpm test -- <path>` ignores
