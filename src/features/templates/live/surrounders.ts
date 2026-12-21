@@ -13,6 +13,10 @@ export interface Surrounder {
   body: string;
   variables?: TemplateVariable[];
   kind: "statement" | "expression";
+  /** Only for whole lines: the first and last lines hold nothing else. */
+  wholeLines?: boolean;
+  /** Puts parentheses around a selection such as `a + b`. */
+  wrapCompound?: boolean;
 }
 
 type Def = Omit<Surrounder, "id" | "kind"> & { kind?: Surrounder["kind"] };
@@ -157,6 +161,49 @@ const rust = set("rust", [
   notParens,
 ]);
 
+/** Braces on their own line, .NET's default style. */
+const csharpBlock = (head: string) => `${head}\n{\n\t$SELECTION$\n}$END$`;
+
+const csharp = set("csharp", [
+  { description: "if", body: csharpBlock("if ($COND$)") },
+  { description: "if / else", body: "if ($COND$)\n{\n\t$SELECTION$\n}\nelse\n{\n\t$END$\n}" },
+  { description: "while", body: csharpBlock("while ($COND$)") },
+  { description: "do / while", body: "do\n{\n\t$SELECTION$\n} while ($COND$);$END$" },
+  {
+    description: "for",
+    body: csharpBlock("for (var $I$ = 0; $I$ < $N$; $I$++)"),
+    variables: [v("I", '"i"'), v("N")],
+  },
+  {
+    description: "foreach",
+    body: csharpBlock("foreach (var $ITEM$ in $ITER$)"),
+    variables: [v("ITER"), v("ITEM", '"item"')],
+  },
+  {
+    description: "try / catch",
+    body: "try\n{\n\t$SELECTION$\n}\ncatch ($EXC$ e)\n{\n\t$END$\n}",
+    variables: [v("EXC", '"Exception"')],
+  },
+  { description: "try / finally", body: "try\n{\n\t$SELECTION$\n}\nfinally\n{\n\t$END$\n}" },
+  {
+    description: "try / catch / finally",
+    body: "try\n{\n\t$SELECTION$\n}\ncatch ($EXC$ e)\n{\n\t$END$\n}\nfinally\n{\n}",
+    variables: [v("EXC", '"Exception"')],
+  },
+  { description: "using", body: csharpBlock("using ($RESOURCE$)") },
+  { description: "lock", body: csharpBlock("lock ($LOCK$)") },
+  { description: "{ }", body: "{\n\t$SELECTION$\n}$END$" },
+  {
+    description: "#region",
+    body: "#region $NAME$\n\n$SELECTION$\n\n#endregion$END$",
+    wholeLines: true,
+    variables: [v("NAME", '"Name"')],
+  },
+  parens,
+  { description: "((Type)expr)", body: "(($TYPE$)$SELECTION$)$END$", kind: "expression", wrapCompound: true },
+  notParens,
+]);
+
 /** The C-family languages without a dedicated set. */
 const cLike = set("c", [
   { description: "if", body: braceBlock("if ($COND$)") },
@@ -174,8 +221,9 @@ const BY_LANGUAGE: Record<string, readonly Surrounder[]> = {
   python,
   go,
   rust,
+  csharp,
   ...Object.fromEntries(TS_LANGS.map((l) => [l, js])),
-  ...Object.fromEntries(["c", "cpp", "csharp", "swift", "scala", "dart", "php", "objective-c"].map((l) => [l, cLike])),
+  ...Object.fromEntries(["c", "cpp", "swift", "scala", "dart", "php", "objective-c"].map((l) => [l, cLike])),
 };
 
 export interface SurroundSelection {
@@ -187,7 +235,8 @@ export interface SurroundSelection {
 
 export function surroundersFor(language: string, sel: SurroundSelection): Surrounder[] {
   const all = BY_LANGUAGE[language] ?? [];
-  const statements = sel.lines || !sel.inline ? all.filter((s) => s.kind === "statement") : [];
+  const statements =
+    sel.lines || !sel.inline ? all.filter((s) => s.kind === "statement" && (sel.lines || !s.wholeLines)) : [];
   const expressions = sel.inline ? all.filter((s) => s.kind === "expression") : [];
   return [...statements, ...expressions];
 }
