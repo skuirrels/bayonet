@@ -252,6 +252,22 @@ describe("surround with", () => {
     );
   });
 
+  it.each([
+    ["a / b", "(()(a / b))"],
+    ["Load(a, b)", "(()Load(a, b))"],
+  ])("casts the whole of %s", async (expr, expected) => {
+    const doc = `class A\n{\n    int x = ${expr};\n}`;
+    const v = await editor("csharp", doc);
+    v.dispatch({ selection: EditorSelection.range(doc.indexOf(expr), doc.indexOf(expr) + expr.length) });
+    surroundWith(v);
+    const req = useChooser.getState().request!;
+    req.onPick(
+      req.items.find((i) => i.label === "((Type)expr)")!,
+      "",
+    );
+    await vi.waitFor(() => expect(v.state.doc.toString()).toContain(`x = ${expected};`));
+  });
+
   it("lists the language's surrounders with numeric mnemonics; a mnemonic key picks", async () => {
     const doc = "class A {\n  void f() {\n    a();\n  }\n}\n";
     const v = await editor("java", doc, doc.indexOf("a();"));

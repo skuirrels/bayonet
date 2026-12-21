@@ -479,7 +479,8 @@ export function surroundWith(
       const t = byId.get(item.key);
       if (!t || view.state.sliceDoc(from, to) !== selection) return;
       view.dispatch({ selection: EditorSelection.range(from, to) });
-      void expandInto(view, t, from, to, { selection, selectionIndent: indent });
+      const wrap = "wrapCompound" in t && t.wrapCompound && isCompound(selection);
+      void expandInto(view, t, from, to, { selection: wrap ? `(${selection})` : selection, selectionIndent: indent });
     },
     onCancel: () => view.focus(),
   });

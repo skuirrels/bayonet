@@ -13,6 +13,10 @@ export interface Surrounder {
   body: string;
   variables?: TemplateVariable[];
   kind: "statement" | "expression";
+  /** Only for whole lines: the first and last lines hold nothing else. */
+  wholeLines?: boolean;
+  /** Puts parentheses around a selection such as `a + b`. */
+  wrapCompound?: boolean;
 }
 
 type Def = Omit<Surrounder, "id" | "kind"> & { kind?: Surrounder["kind"] };
@@ -192,10 +196,11 @@ const csharp = set("csharp", [
   {
     description: "#region",
     body: "#region $NAME$\n\n$SELECTION$\n\n#endregion$END$",
+    wholeLines: true,
     variables: [v("NAME", '"Name"')],
   },
   parens,
-  { description: "((Type)expr)", body: "(($TYPE$)$SELECTION$)$END$", kind: "expression" },
+  { description: "((Type)expr)", body: "(($TYPE$)$SELECTION$)$END$", kind: "expression", wrapCompound: true },
   notParens,
 ]);
 
@@ -230,7 +235,8 @@ export interface SurroundSelection {
 
 export function surroundersFor(language: string, sel: SurroundSelection): Surrounder[] {
   const all = BY_LANGUAGE[language] ?? [];
-  const statements = sel.lines || !sel.inline ? all.filter((s) => s.kind === "statement") : [];
+  const statements =
+    sel.lines || !sel.inline ? all.filter((s) => s.kind === "statement" && (sel.lines || !s.wholeLines)) : [];
   const expressions = sel.inline ? all.filter((s) => s.kind === "expression") : [];
   return [...statements, ...expressions];
 }

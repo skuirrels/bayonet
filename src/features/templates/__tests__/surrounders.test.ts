@@ -48,6 +48,12 @@ describe("surround with entries", () => {
     for (const s of csharp) expect(s.body, s.description).not.toMatch(/\S[ \t]*\{\n|\}[ \t]*(else|catch|finally)/);
   });
 
+  it("offers #region for whole lines only", () => {
+    const has = (lines: boolean) =>
+      surroundersFor("csharp", { lines, inline: false }).some((s) => s.description === "#region");
+    expect([has(true), has(false)]).toEqual([true, false]);
+  });
+
   it("filters statement and expression surrounders by the selection", () => {
     const kinds = (lines: boolean, inline: boolean) =>
       new Set(surroundersFor("typescript", { lines, inline }).map((s) => s.kind));
